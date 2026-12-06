@@ -6,6 +6,12 @@
  * You may obtain a copy of the License at
  *
  *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 package object
@@ -17,7 +23,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,12 +34,14 @@ import (
 )
 
 type fakeOmniStore struct {
-	mu   sync.Mutex
-	data map[string][]byte
+	mu        sync.Mutex
+	data      map[string][]byte
+	statCalls int
+	deleted   map[string]bool
 }
 
 func newFakeOmniStore() *fakeOmniStore {
-	return &fakeOmniStore{data: make(map[string][]byte)}
+	return &fakeOmniStore{data: make(map[string][]byte), deleted: make(map[string]bool)}
 }
 
 func fakeKey(ref omnistore.ChunkRef) string {
@@ -54,26 +61,57 @@ func (f *fakeOmniStore) ReadAt(_ context.Context, ref omnistore.ChunkRef, off ui
 	return copy(p, data[off:]), nil
 }
 
-func (f *fakeOmniStore) WriteAt(_ context.Context, ref omnistore.ChunkRef, off uint32, p []byte) (int, error) {
+func (f *fakeOmniStore) ReadChunk(_ context.Context, ref omnistore.ChunkRef, off, length uint32) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	data, ok := f.data[fakeKey(ref)]
+	if !ok {
+		return nil, omnistore.ErrNotFound
+	}
+	if uint64(off) >= uint64(len(data)) {
+		return nil, nil
+	}
+	end := uint64(off) + uint64(length)
+	if end > uint64(len(data)) {
+		end = uint64(len(data))
+	}
+	return append([]byte(nil), data[off:end]...), nil
+}
+
+func (f *fakeOmniStore) ReadChunkInto(ctx context.Context, ref omnistore.ChunkRef, off, length uint32, buffer []byte) ([]byte, error) {
+	data, err := f.ReadChunk(ctx, ref, off, length)
+	return append(buffer[:0], data...), err
+}
+
+func (f *fakeOmniStore) PutChunk(_ context.Context, ref omnistore.ChunkRef, p []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := fakeKey(ref)
-	data := f.data[key]
-	end := int(off) + len(p)
-	if end > int(omnistore.MaxChunkSize) {
-		return 0, omnistore.ErrOutOfRange
+	if f.deleted[key] {
+		return omnistore.ErrDeleted
 	}
-	if len(data) < end {
-		data = append(data, make([]byte, end-len(data))...)
+	if data, ok := f.data[key]; ok {
+		if bytes.Equal(data, p) {
+			return nil
+		}
+		return omnistore.ErrConflict
 	}
-	copy(data[off:], p)
-	f.data[key] = data
-	return len(p), nil
+	if len(p) > int(omnistore.MaxChunkSize) {
+		return omnistore.ErrOutOfRange
+	}
+	f.data[key] = append([]byte(nil), p...)
+	return nil
+}
+
+// A regression tripwire: production adapter must never invoke Mutable writes.
+func (f *fakeOmniStore) WriteAt(context.Context, omnistore.ChunkRef, uint32, []byte) (int, error) {
+	panic("JuiceFS adapter invoked Mutable WriteAt")
 }
 
 func (f *fakeOmniStore) Stat(_ context.Context, ref omnistore.ChunkRef) (omnistore.ChunkInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.statCalls++
 	data, ok := f.data[fakeKey(ref)]
 	if !ok {
 		return omnistore.ChunkInfo{}, omnistore.ErrNotFound
@@ -85,9 +123,7 @@ func (f *fakeOmniStore) Delete(_ context.Context, ref omnistore.ChunkRef) error 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := fakeKey(ref)
-	if _, ok := f.data[key]; !ok {
-		return omnistore.ErrNotFound
-	}
+	f.deleted[key] = true
 	delete(f.data, key)
 	return nil
 }
@@ -128,6 +164,107 @@ func (f *fakeOmniStore) ListChunks(_ context.Context, poolID uint64, prefix, mar
 }
 
 func (f *fakeOmniStore) Close() error { return nil }
+
+func TestOmniStoreReadBufferLifetime(t *testing.T) {
+	store := &omnistoreStorage{client: newFakeOmniStore(), poolID: 1}
+	ctx := context.Background()
+	a := bytes.Repeat([]byte("a"), 128<<10)
+	b := bytes.Repeat([]byte("b"), 128<<10)
+	for key, data := range map[string][]byte{"a": a, "b": b} {
+		if err := store.Put(ctx, key, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := store.Get(ctx, "a", 0, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := store.Get(ctx, "b", 0, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(first)
+	if err != nil || !bytes.Equal(data, a) {
+		t.Fatalf("another Get overwrote an open reader: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The first lease can be reused while the second reader remains untouched.
+	for i := 0; i < 10; i++ {
+		reader, err := store.Get(ctx, "a", 0, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err = io.ReadAll(second)
+	if err != nil || !bytes.Equal(data, b) {
+		t.Fatalf("Close/reuse corrupted another lease: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := second.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("closed reader retained pooled bytes: %d %v", n, err)
+	}
+	if _, err := store.Get(ctx, "absent", 0, -1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing object: %v", err)
+	}
+}
+
+func TestOmniStoreIdleBuffersAreBounded(t *testing.T) {
+	var pool omniBufferPool
+	leases := make([]*[]byte, 64)
+	for i := range leases {
+		leases[i] = pool.Get()
+		*leases[i] = make([]byte, 128<<10)
+	}
+	for _, lease := range leases {
+		pool.Put(lease)
+	}
+	if got := len(pool.idle); got != 4 {
+		t.Fatalf("idle leases = %d, want bounded retention of 4", got)
+	}
+	for i := 0; i < 4; i++ {
+		if len(*pool.Get()) != 128<<10 {
+			t.Fatal("retained lease was not reused")
+		}
+	}
+	if len(*pool.Get()) != 0 {
+		t.Fatal("overflow leases were retained")
+	}
+}
+
+func TestOmniStorePhysicalPayloadSize(t *testing.T) {
+	store := &omnistoreStorage{client: newFakeOmniStore(), poolID: 1}
+	ctx := context.Background()
+	// The logical key size is not a physical limit: compression/encryption can
+	// add overhead. An unbounded read must still retrieve all physical bytes.
+	key := "chunks/1_0_131072"
+	payload := bytes.Repeat([]byte{0x39}, (128<<10)+97)
+	if err := store.Put(ctx, key, bytes.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	r, err := store.Get(ctx, key, 0, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.(*omniReadCloser).Size() >= int64(omnistore.MaxChunkSize) {
+		t.Fatal("small block unnecessarily allocated 4 MiB")
+	}
+	data, err := io.ReadAll(r)
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("physical overhead was truncated: %d %v", len(data), err)
+	}
+}
 
 func TestParseOmniStoreEndpoint(t *testing.T) {
 	parsed, err := parseOmniStoreEndpoint("omnistore://pool/sync-prefix?pool-id=7&mon=mon-a:3333,mon-b:3333&mon=mon-c:3333")
@@ -225,132 +362,54 @@ func TestOmniStoreObjectOperations(t *testing.T) {
 	}
 }
 
-func TestOmniStoreMtimePersistsAcrossAdapterInstances(t *testing.T) {
+func TestOmniStoreJuiceFSChunkReadUsesEncodedSize(t *testing.T) {
 	client := newFakeOmniStore()
+	store := &omnistoreStorage{client: client, poolID: 1}
 	ctx := context.Background()
-	first := &omnistoreStorage{client: client, poolID: 1, mtimes: make(map[string]time.Time)}
-	if err := first.Put(ctx, "mtime-object", bytes.NewReader([]byte("value"))); err != nil {
-		t.Fatal(err)
-	}
-	firstInfo, err := first.Head(ctx, "mtime-object")
-	if err != nil {
+	key := "chunks/0/0/42_0_5"
+	if err := store.Put(ctx, key, bytes.NewReader([]byte("hello"))); err != nil {
 		t.Fatal(err)
 	}
 
-	second := &omnistoreStorage{client: client, poolID: 1, mtimes: make(map[string]time.Time)}
-	secondInfo, err := second.Head(ctx, "mtime-object")
-	if err != nil {
-		t.Fatal(err)
+	client.mu.Lock()
+	client.statCalls = 0
+	client.mu.Unlock()
+	got := readOmniObject(t, store, key, 1, 3)
+	if string(got) != "ell" {
+		t.Fatalf("chunk range read: got %q, want %q", got, "ell")
 	}
-	if firstInfo.Mtime().IsZero() || !firstInfo.Mtime().Equal(secondInfo.Mtime()) {
-		t.Fatalf("mtime was not persisted: first=%s second=%s", firstInfo.Mtime(), secondInfo.Mtime())
+	client.mu.Lock()
+	statCalls := client.statCalls
+	client.mu.Unlock()
+	if statCalls != 0 {
+		t.Fatalf("chunk fast path issued %d Stat calls, want 0", statCalls)
 	}
-	if err := second.Delete(ctx, "mtime-object"); err != nil {
-		t.Fatal(err)
+
+	if got := readOmniObject(t, store, key, 0, -1); string(got) != "hello" {
+		t.Fatalf("full chunk read: got %q, want %q", got, "hello")
 	}
 }
 
-func TestOmniStoreFragmentedPut(t *testing.T) {
-	store := &omnistoreStorage{client: newFakeOmniStore(), poolID: 1}
-	ctx := context.Background()
-	want := make([]byte, int(omnistore.MaxChunkSize)+17)
-	for i := range want {
-		want[i] = byte(i % 251)
-	}
-	if err := store.Put(ctx, "large", bytes.NewReader(want)); err != nil {
-		t.Fatalf("fragmented put: %v", err)
-	}
-	if info, err := store.Head(ctx, "large"); err != nil || info.Size() != int64(len(want)) {
-		t.Fatalf("fragmented head: size=%d err=%v", info.Size(), err)
-	}
-	if got := readOmniObject(t, store, "large", int64(omnistore.MaxChunkSize)-7, 24); !bytes.Equal(got, want[omnistore.MaxChunkSize-7:omnistore.MaxChunkSize+17]) {
-		t.Fatal("fragmented cross-part range does not match")
-	}
-	objects, more, token, err := store.List(ctx, "", "", "", "", 10, false)
-	if err != nil || more || token != "" || len(objects) != 1 || objects[0].Key() != "large" || objects[0].Size() != int64(len(want)) {
-		t.Fatalf("fragmented list: objects=%v more=%v token=%q err=%v", objects, more, token, err)
-	}
-	objects, more, token, err = store.List(ctx, "", "large", "", "", 10, false)
-	if err != nil || more || token != "" || len(objects) != 0 {
-		t.Fatalf("fragmented list after startAfter: objects=%v more=%v token=%q err=%v", objects, more, token, err)
-	}
-	if err := store.Delete(ctx, "large"); err != nil {
-		t.Fatalf("fragmented delete: %v", err)
-	}
-	if _, err := store.Head(ctx, "large"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("fragmented head after delete: %v", err)
-	}
-}
+func TestOmniStoreJuiceFSChunkFullReadUsesPhysicalSize(t *testing.T) {
+	client := newFakeOmniStore()
+	store := &omnistoreStorage{client: client, poolID: 1}
+	key := "chunks/0/0/43_0_1048576"
+	physical := []byte("compressed")
 
-func TestOmniStoreList(t *testing.T) {
-	store := &omnistoreStorage{client: newFakeOmniStore(), poolID: 1}
-	ctx := context.Background()
-	for key, value := range map[string]string{
-		"a/one": "1",
-		"a/two": "22",
-		"b/one": "333",
-	} {
-		if err := store.Put(ctx, key, bytes.NewReader([]byte(value))); err != nil {
-			t.Fatal(err)
-		}
-	}
+	client.mu.Lock()
+	client.data[fakeKey(omnistore.ChunkRef{PoolID: 1, ChunkID: key})] = append([]byte(nil), physical...)
+	client.statCalls = 0
+	client.mu.Unlock()
 
-	objects, hasMore, token, err := store.List(ctx, "", "", "", "", 2, false)
-	if err != nil {
-		t.Fatal(err)
+	got := readOmniObject(t, store, key, 0, -1)
+	if !bytes.Equal(got, physical) {
+		t.Fatalf("full compressed chunk read: got %q, want %q", got, physical)
 	}
-	if !hasMore || token != "a/two" || len(objects) != 2 {
-		t.Fatalf("first page: objects=%d hasMore=%v token=%q", len(objects), hasMore, token)
-	}
-	objects, hasMore, token, err = store.List(ctx, "", "", token, "", 2, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hasMore || token != "" || len(objects) != 1 || objects[0].Key() != "b/one" || objects[0].Size() != 3 {
-		t.Fatalf("second page: objects=%d hasMore=%v token=%q", len(objects), hasMore, token)
-	}
-
-	objects, hasMore, _, err = store.List(ctx, "", "", "", "/", 2, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hasMore || len(objects) != 2 || objects[0].Key() != "a/" || !objects[0].IsDir() || objects[1].Key() != "b/" {
-		t.Fatalf("delimiter listing: objects=%v hasMore=%v", objects, hasMore)
-	}
-
-	// A raw page can contain more than one object under the same virtual
-	// directory. Verify that delimiter pagination neither repeats a directory
-	// nor skips the next one when the visible page limit is one.
-	for key, value := range map[string]string{
-		"c/one": "1",
-		"c/two": "2",
-		"d/one": "3",
-	} {
-		if err := store.Put(ctx, key, bytes.NewReader([]byte(value))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var got []string
-	marker := ""
-	for {
-		page, more, next, err := store.List(ctx, "", "", marker, "/", 1, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(page) != 1 {
-			t.Fatalf("delimiter page length: got %d, want 1", len(page))
-		}
-		got = append(got, page[0].Key())
-		if !more {
-			break
-		}
-		if next == "" || next == marker {
-			t.Fatalf("delimiter marker did not advance: previous=%q next=%q", marker, next)
-		}
-		marker = next
-	}
-	if want := []string{"a/", "b/", "c/", "d/"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("delimiter pagination: got %v, want %v", got, want)
+	client.mu.Lock()
+	statCalls := client.statCalls
+	client.mu.Unlock()
+	if statCalls != 0 {
+		t.Fatalf("full compressed chunk read issued %d Stat calls, want 0", statCalls)
 	}
 }
 
@@ -371,300 +430,300 @@ func readOmniObject(t *testing.T, store ObjectStorage, key string, off, limit in
 // TestOmniStoreAgainstCluster exercises the ObjectStorage operations currently
 // backed by the OmniStore Chunk API. It deliberately does not call
 // testStorage: Copy and multipart operations are still unsupported.
-func TestOmniStoreAgainstCluster(t *testing.T) {
-	endpoint := os.Getenv("OMNISTORE_JUICEFS_ENDPOINT")
-	if endpoint == "" {
-		t.Skip("set OMNISTORE_JUICEFS_ENDPOINT to run against a live OmniStore cluster")
-	}
-	store, err := CreateStorage("omnistore", endpoint, "", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer Shutdown(store)
 
+func TestOmniStoreImmutableContract(t *testing.T) {
+	store := &omnistoreStorage{client: newFakeOmniStore(), poolID: 1}
+	testOmniImmutableContract(t, store)
+
+}
+
+func testOmniImmutableContract(t *testing.T, store ObjectStorage) {
+	t.Helper()
 	ctx := context.Background()
-	prefix := fmt.Sprintf("juicefs-live-%d/", time.Now().UnixNano())
-	keys := []string{
-		prefix + "small",
-		prefix + "empty",
-		prefix + "boundary",
-		prefix + "large",
-		prefix + "concurrent-0",
-		prefix + "concurrent-1",
-		prefix + "concurrent-2",
-		prefix + "concurrent-3",
-		prefix + "concurrent-overwrite",
-	}
-	for _, key := range keys {
-		key := key
-		t.Cleanup(func() { _ = store.Delete(ctx, key) })
-	}
-
-	// Small writes cover the final, non-4 MiB JuiceFS block and the range
-	// mapping used by Get.
-	smallKey := prefix + "small"
-	if err := store.Put(ctx, smallKey, bytes.NewReader([]byte("hello"))); err != nil {
-		t.Fatalf("put small object: %v", err)
-	}
-	if got, want := string(readOmniObject(t, store, smallKey, 0, -1)), "hello"; got != want {
-		t.Fatalf("full read: got %q, want %q", got, want)
-	}
-	if got, want := string(readOmniObject(t, store, smallKey, 1, 3)), "ell"; got != want {
-		t.Fatalf("range read: got %q, want %q", got, want)
-	}
-	info, err := store.Head(ctx, smallKey)
-	if err != nil {
-		t.Fatalf("head small object: %v", err)
-	}
-	if info.Size() != 5 {
-		t.Fatalf("head size: got %d, want 5", info.Size())
-	}
-	emptyKey := prefix + "empty"
-	if err := store.Put(ctx, emptyKey, bytes.NewReader(nil)); err != nil {
-		t.Fatalf("put empty object: %v", err)
-	}
-	if got := readOmniObject(t, store, emptyKey, 0, -1); len(got) != 0 {
-		t.Fatalf("empty object read: got %d bytes", len(got))
-	}
-	if info, err := store.Head(ctx, emptyKey); err != nil || info.Size() != 0 {
-		t.Fatalf("empty object head: size=%d err=%v", info.Size(), err)
-	}
-
-	// Same-key overwrite and shrink are both safe. A shrink is published via
-	// an immutable generation and manifest because the Chunk API has no
-	// truncate operation.
-	if err := store.Put(ctx, smallKey, bytes.NewReader([]byte("hello-world"))); err != nil {
-		t.Fatalf("same-key overwrite: %v", err)
-	}
-	if got, want := string(readOmniObject(t, store, smallKey, 0, -1)), "hello-world"; got != want {
-		t.Fatalf("overwrite read: got %q, want %q", got, want)
-	}
-	if err := store.Put(ctx, smallKey, bytes.NewReader([]byte("bye"))); err != nil {
-		t.Fatalf("shrink overwrite: %v", err)
-	}
-	if got, want := string(readOmniObject(t, store, smallKey, 0, -1)), "bye"; got != want {
-		t.Fatalf("shrink overwrite: got %q, want %q", got, want)
-	}
-
-	// Exercise the exact 4 MiB upper bound and a range at the end of the
-	// object. The oversized case is covered by the local fake-client test
-	// above, so the live test focuses on the boundary accepted by the cluster.
-	boundaryKey := prefix + "boundary"
-	boundary := make([]byte, int(omnistore.MaxChunkSize))
-	for i := range boundary {
-		boundary[i] = byte(i % 251)
-	}
-	if err := store.Put(ctx, boundaryKey, bytes.NewReader(boundary)); err != nil {
-		t.Fatalf("put max-size object: %v", err)
-	}
-	info, err = store.Head(ctx, boundaryKey)
-	if err != nil {
-		t.Fatalf("head max-size object: %v", err)
-	}
-	if info.Size() != int64(len(boundary)) {
-		t.Fatalf("max-size head: got %d, want %d", info.Size(), len(boundary))
-	}
-	tail := readOmniObject(t, store, boundaryKey, int64(len(boundary)-32), 32)
-	if !bytes.Equal(tail, boundary[len(boundary)-32:]) {
-		t.Fatal("max-size tail range does not match written data")
-	}
-
-	// Direct ObjectStorage users may submit a logical object larger than one
-	// OmniStore Chunk. Verify the adapter's manifest and multi-Chunk range path,
-	// then replace it with a small object to cover representation changes.
-	largeKey := prefix + "large"
-	large := make([]byte, int(omnistore.MaxChunkSize)+17)
-	for i := range large {
-		large[i] = byte((i * 7) % 251)
-	}
-	if err := store.Put(ctx, largeKey, bytes.NewReader(large)); err != nil {
-		t.Fatalf("put fragmented object: %v", err)
-	}
-	if got := readOmniObject(t, store, largeKey, int64(omnistore.MaxChunkSize)-7, 24); !bytes.Equal(got, large[omnistore.MaxChunkSize-7:]) {
-		t.Fatal("fragmented cross-part range does not match written data")
-	}
-	if info, err := store.Head(ctx, largeKey); err != nil || info.Size() != int64(len(large)) {
-		t.Fatalf("fragmented head: size=%d err=%v", info.Size(), err)
-	}
-	replacement := []byte("small-after-fragmented")
-	if err := store.Put(ctx, largeKey, bytes.NewReader(replacement)); err != nil {
-		t.Fatalf("replace fragmented object with single chunk: %v", err)
-	}
-	if got := readOmniObject(t, store, largeKey, 0, -1); !bytes.Equal(got, replacement) {
-		t.Fatalf("replacement after fragmented object: got %q", got)
-	}
-
-	// Concurrent writes to independent Chunk IDs exercise placement, PG
-	// leader forwarding and replicated commit without introducing an
-	// application-level last-writer-wins assumption.
-	var wg sync.WaitGroup
-	errCh := make(chan error, 4)
-	for i := 0; i < 4; i++ {
-		i := i
-		key := fmt.Sprintf("%sconcurrent-%d", prefix, i)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			payload := []byte(fmt.Sprintf("payload-%d", i))
-			if err := store.Put(ctx, key, bytes.NewReader(payload)); err != nil {
-				errCh <- fmt.Errorf("put %q: %w", key, err)
-				return
+	prefix := fmt.Sprintf("immutable-%d/", time.Now().UnixNano())
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"small", []byte("hello")},
+		{"empty", nil},
+		{"maximum", bytes.Repeat([]byte{0x73}, int(omnistore.MaxChunkSize))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := prefix + tc.name
+			defer func() {
+				if err := store.Delete(ctx, key); err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := store.Put(ctx, key, bytes.NewReader(tc.data)); err != nil {
+				t.Fatal(err)
 			}
-			got, err := readOmniObjectForTest(ctx, store, key)
-			if err != nil {
-				errCh <- fmt.Errorf("get %q: %w", key, err)
-				return
+			if err := store.Put(ctx, key, bytes.NewReader(tc.data)); err != nil {
+				t.Fatalf("idempotent Put: %v", err)
 			}
-			if !bytes.Equal(got, payload) {
-				errCh <- fmt.Errorf("read %q: got %q, want %q", key, got, payload)
+			if got := readOmniObject(t, store, key, 0, -1); !bytes.Equal(got, tc.data) {
+				t.Fatal("payload mismatch")
 			}
-		}()
+			info, err := store.Head(ctx, key)
+			if err != nil || info.Size() != int64(len(tc.data)) {
+				t.Fatalf("Head: %v %v", info, err)
+			}
+			if err := store.Put(ctx, key, bytes.NewReader([]byte("different"))); !errors.Is(err, omnistore.ErrConflict) {
+				t.Fatalf("overwrite: %v", err)
+			}
+			if err := store.Delete(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Put(ctx, key, bytes.NewReader(tc.data)); !errors.Is(err, omnistore.ErrDeleted) {
+				t.Fatalf("deleted ID reused: %v", err)
+			}
+			if _, err := store.Get(ctx, key, 0, 0); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("zero-range missing Get: %v", err)
+			}
+		})
 	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		if err != nil {
-			t.Error(err)
-		}
+	key := prefix + "oversize"
+	if err := store.Put(ctx, key, bytes.NewReader(make([]byte, int(omnistore.MaxChunkSize)+1))); !errors.Is(err, omnistore.ErrOutOfRange) {
+		t.Fatalf("oversize: %v", err)
 	}
-
-	// Concurrent same-key writes must publish one complete payload. The
-	// adapter does not promise which request wins, but a reader must never see
-	// a payload assembled from both writers.
-	overwriteKey := prefix + "concurrent-overwrite"
-	payloadA := bytes.Repeat([]byte("A"), 64<<10)
-	payloadB := bytes.Repeat([]byte("B"), 64<<10)
-	errCh = make(chan error, 2)
-	for _, payload := range [][]byte{payloadA, payloadB} {
-		payload := payload
-		go func() {
-			errCh <- store.Put(ctx, overwriteKey, bytes.NewReader(payload))
-		}()
+	if _, err := store.Head(ctx, key); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("oversize created an object: %v", err)
 	}
-	for i := 0; i < 2; i++ {
-		if err := <-errCh; err != nil {
-			t.Fatalf("same-key concurrent put: %v", err)
-		}
+	if store.Limits().IsSupportMultipartUpload {
+		t.Fatal("immutable adapter advertises multipart")
 	}
-	got, err := readOmniObjectForTest(ctx, store, overwriteKey)
-	if err != nil {
-		t.Fatalf("same-key concurrent get: %v", err)
-	}
-	if !bytes.Equal(got, payloadA) && !bytes.Equal(got, payloadB) {
-		t.Fatal("same-key concurrent get returned a mixed payload")
-	}
-
-	// Listing is served by each PG and merged by the SDK. Use a small page so
-	// the test also verifies the exclusive continuation marker.
-	listed := make(map[string]int64)
-	marker := ""
-	for {
-		page, hasMore, next, err := store.List(ctx, prefix, "", marker, "", 2, false)
-		if err != nil {
-			t.Fatalf("list: %v", err)
-		}
-		for _, object := range page {
-			listed[object.Key()] = object.Size()
-		}
-		if !hasMore {
-			break
-		}
-		if next == "" || next == marker {
-			t.Fatalf("list marker did not advance: previous=%q next=%q", marker, next)
-		}
-		marker = next
-	}
-	if got, want := len(listed), len(keys); got != want {
-		t.Fatalf("list count: got %d, want %d", got, want)
-	}
-	if got, want := listed[smallKey], int64(len("bye")); got != want {
-		t.Fatalf("listed small size: got %d, want %d", got, want)
-	}
-	if got, want := listed[emptyKey], int64(0); got != want {
-		t.Fatalf("listed empty size: got %d, want %d", got, want)
-	}
-	if got, want := listed[boundaryKey], int64(len(boundary)); got != want {
-		t.Fatalf("listed boundary size: got %d, want %d", got, want)
-	}
-	if got, want := listed[largeKey], int64(len(replacement)); got != want {
-		t.Fatalf("listed replacement size: got %d, want %d", got, want)
-	}
-	afterLarge, _, _, err := store.List(ctx, prefix, largeKey, "", "", 100, false)
-	if err != nil {
-		t.Fatalf("list after large object: %v", err)
-	}
-	for _, object := range afterLarge {
-		if object.Key() <= largeKey || isOmniPartKey(object.Key()) {
-			t.Fatalf("list after large object returned invalid entry %q", object.Key())
-		}
-	}
-
-	// Exercise virtual-directory pagination against the real cluster. Two
-	// objects share the first directory so a page boundary must not repeat it
-	// or skip the following directory.
-	delimiterPrefix := fmt.Sprintf("juicefs-live-delimiter-%d/", time.Now().UnixNano())
-	delimiterKeys := []string{
-		delimiterPrefix + "a/one",
-		delimiterPrefix + "a/two",
-		delimiterPrefix + "b/one",
-	}
-	for _, key := range delimiterKeys {
-		key := key
-		if err := store.Put(ctx, key, bytes.NewReader([]byte(key))); err != nil {
-			t.Fatalf("put delimiter object %q: %v", key, err)
-		}
-		t.Cleanup(func() { _ = store.Delete(ctx, key) })
-	}
-	var directories []string
-	marker = ""
-	for {
-		page, more, next, err := store.List(ctx, delimiterPrefix, "", marker, "/", 1, false)
-		if err != nil {
-			t.Fatalf("delimiter list: %v", err)
-		}
-		if len(page) != 1 || !page[0].IsDir() {
-			t.Fatalf("delimiter page: objects=%v", page)
-		}
-		directories = append(directories, page[0].Key())
-		if !more {
-			break
-		}
-		if next == "" || next == marker {
-			t.Fatalf("delimiter marker did not advance: previous=%q next=%q", marker, next)
-		}
-		marker = next
-	}
-	wantDirectories := []string{delimiterPrefix + "a/", delimiterPrefix + "b/"}
-	if !reflect.DeepEqual(directories, wantDirectories) {
-		t.Fatalf("delimiter directories: got %v, want %v", directories, wantDirectories)
-	}
-
-	// Delete is idempotent, and a deleted Chunk is no longer readable.
-	if err := store.Delete(ctx, smallKey); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	if err := store.Delete(ctx, smallKey); err != nil {
-		t.Fatalf("repeat delete: %v", err)
-	}
-	if _, err := store.Head(ctx, smallKey); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("head after delete: got %v, want os.ErrNotExist", err)
+	if _, err := store.CreateMultipartUpload(ctx, prefix+"multipart"); err == nil {
+		t.Fatal("multipart unexpectedly supported")
 	}
 }
 
-// TestOmniStoreSupportedObjectContractAgainstCluster reuses JuiceFS' common
-// object contract to validate the OmniStore adapter against the real cluster.
-func TestOmniStoreSupportedObjectContractAgainstCluster(t *testing.T) {
+func TestOmniStoreImmutableList(t *testing.T) {
+	client := newFakeOmniStore()
+	store := &omnistoreStorage{client: client, poolID: 1, prefix: "volume/"}
+	ctx := context.Background()
+	for _, key := range []string{"chunks/a", "chunks/b", "chunks/c"} {
+		if err := store.Put(ctx, key, strings.NewReader(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, more, next, err := store.List(ctx, "chunks/", "", "", "", 2, false)
+	if err != nil || !more || next != "chunks/b" || len(first) != 2 {
+		t.Fatalf("first page: %v %v %q %v", first, more, next, err)
+	}
+	second, more, next, err := store.List(ctx, "chunks/", "", next, "", 2, false)
+	if err != nil || more || next != "" || len(second) != 1 || second[0].Key() != "chunks/c" {
+		t.Fatalf("second page: %v %v %q %v", second, more, next, err)
+	}
+	if len(client.data) != 3 {
+		t.Fatal("adapter created auxiliary metadata chunks")
+	}
+	if _, _, _, err := store.List(ctx, "", "", "", "/", 2, false); err == nil {
+		t.Fatal("delimiter support unexpectedly advertised")
+	}
+}
+
+func TestOmniStoreImmutableReadErrors(t *testing.T) {
+	client := newFakeOmniStore()
+	store := &omnistoreStorage{client: client, poolID: 1}
+	ctx := context.Background()
+	for _, tc := range []struct{ off, limit int64 }{{-1, -1}, {0, -2}} {
+		if _, err := store.Get(ctx, "chunks/1_0_5", tc.off, tc.limit); !errors.Is(err, omnistore.ErrInvalidArgument) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Get(ctx, "chunks/1_0_5", 0, -1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, "chunks/2_0_5", strings.NewReader("bad")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ctx, "chunks/2_0_5", 0, 5); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("short exact read: %v", err)
+	}
+	// Compression can enlarge a small block. Full reads return physical bytes,
+	// not the logical size encoded in the key.
+	if err := store.Put(ctx, "chunks/3_0_1", strings.NewReader("compressed-header")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readOmniObject(t, store, "chunks/3_0_1", 0, -1); string(got) != "compressed-header" {
+		t.Fatal(string(got))
+	}
+}
+
+func TestOmniStoreSizedReaderRemainingBytes(t *testing.T) {
+	client := newFakeOmniStore()
+	store := &omnistoreStorage{client: client, poolID: 1}
+	ctx := context.Background()
+	reader := bytes.NewReader([]byte("prefix-payload"))
+	if _, err := reader.Seek(7, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, "chunks/4_0_7", reader); err != nil {
+		t.Fatal(err)
+	}
+	if got := readOmniObject(t, store, "chunks/4_0_7", 0, -1); string(got) != "payload" {
+		t.Fatalf("remaining bytes = %q", got)
+	}
+	if err := store.Put(ctx, "too-large", bytes.NewReader(make([]byte, int(omnistore.MaxChunkSize)+1))); !errors.Is(err, omnistore.ErrOutOfRange) {
+		t.Fatalf("oversized sized reader = %v", err)
+	}
+	if _, err := store.read(ctx, "overflow", 0, 4294967296, true); !errors.Is(err, omnistore.ErrOutOfRange) {
+		t.Fatalf("overflowing read length = %v", err)
+	}
+}
+
+type blockedOmniPutStore struct {
+	*fakeOmniStore
+	entered chan []byte
+	resume  chan error
+}
+
+func (f *blockedOmniPutStore) PutChunk(ctx context.Context, ref omnistore.ChunkRef, data []byte) error {
+	if ref.ChunkID == "held" {
+		f.entered <- data
+		select {
+		case err := <-f.resume:
+			if err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return f.fakeOmniStore.PutChunk(ctx, ref, data)
+}
+
+func TestOmniStorePutBufferLifetime(t *testing.T) {
+	for _, outcome := range []string{"success", "error", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			client := &blockedOmniPutStore{
+				fakeOmniStore: newFakeOmniStore(),
+				entered:       make(chan []byte, 1), resume: make(chan error, 1),
+			}
+			defer close(client.resume)
+			store := &omnistoreStorage{client: client, poolID: 1}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			large := bytes.Repeat([]byte{0xa7}, int(omnistore.MaxChunkSize))
+			finished := make(chan error, 1)
+			go func() { finished <- store.Put(ctx, "held", bytes.NewReader(large)) }()
+			var held []byte
+			select {
+			case held = <-client.entered:
+			case <-ctx.Done():
+				t.Fatal("Put never reached the synchronous SDK call")
+			}
+			// Concurrent calls must not reuse the in-flight payload's lease.
+			for i, data := range [][]byte{[]byte("short"), nil, bytes.Repeat([]byte{0x39}, len(large))} {
+				key := fmt.Sprintf("other-%d", i)
+				if err := store.Put(ctx, key, bytes.NewReader(data)); err != nil {
+					t.Fatal(err)
+				}
+				if got := readOmniObject(t, store, key, 0, -1); !bytes.Equal(got, data) {
+					t.Fatal("buffer reuse exposed stale bytes or incorrect length")
+				}
+			}
+			if !bytes.Equal(held, large) {
+				t.Fatal("in-flight SDK payload was overwritten by another Put")
+			}
+			var want error
+			switch outcome {
+			case "error":
+				want = omnistore.ErrUnavailable
+				client.resume <- want
+			case "cancel":
+				want = context.Canceled
+				cancel()
+			default:
+				client.resume <- nil
+			}
+			select {
+			case err := <-finished:
+				if !errors.Is(err, want) {
+					t.Fatalf("Put returned %v, want %v", err, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Put did not release its lease")
+			}
+			if err := store.Put(context.Background(), "after", bytes.NewReader([]byte("after"))); err != nil {
+				t.Fatal(err)
+			}
+			if outcome == "success" && !bytes.Equal(readOmniObject(t, store, "held", 0, -1), large) {
+				t.Fatal("successful Put data changed after the scratch buffer was returned")
+			}
+		})
+	}
+}
+
+func TestOmniStoreAgainstCluster(t *testing.T) {
 	endpoint := os.Getenv("OMNISTORE_JUICEFS_ENDPOINT")
 	if endpoint == "" {
-		t.Skip("set OMNISTORE_JUICEFS_ENDPOINT to run against a live OmniStore cluster")
+		t.Skip("set OMNISTORE_JUICEFS_ENDPOINT for the live Immutable cluster")
 	}
-	store, err := CreateStorage("omnistore", endpoint, "", "", "")
+	storage, err := CreateStorage("omnistore", endpoint, "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer Shutdown(store)
-
-	testStorage(t, store)
+	defer Shutdown(storage)
+	store := storage.(*omnistoreStorage)
+	client := store.client.(omnistore.Client)
+	ref := store.ref(fmt.Sprintf("mutable-must-fail-%d", time.Now().UnixNano()))
+	if _, err := client.WriteAt(context.Background(), ref, 0, []byte("forbidden")); !errors.Is(err, omnistore.ErrUnsupported) {
+		t.Fatalf("cluster is not an Immutable pool: WriteAt returned %v", err)
+	}
+	testOmniImmutableContract(t, store)
+	t.Run("parallel-read-without-retry", func(t *testing.T) {
+		parsed, err := parseOmniStoreEndpoint(endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader, err := omnistore.New(omnistore.Config{
+			Monitors: parsed.monitors, PoolID: parsed.poolID,
+			RequestTimeout: 10 * time.Second, MaxRetries: 0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		ctx := context.Background()
+		key := fmt.Sprintf("parallel-read-%d", time.Now().UnixNano())
+		payload := bytes.Repeat([]byte{0x57}, int(omnistore.MaxChunkSize))
+		if err := store.Put(ctx, key, bytes.NewReader(payload)); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := store.Delete(ctx, key); err != nil {
+				t.Error(err)
+			}
+		}()
+		start := make(chan struct{})
+		results := make(chan error, 16)
+		for i := 0; i < 16; i++ {
+			go func() {
+				<-start
+				buf := make([]byte, len(payload))
+				for j := 0; j < 3; j++ {
+					n, err := reader.ReadAt(ctx, store.ref(key), 0, buf)
+					if err != nil {
+						results <- err
+						return
+					}
+					if n != len(buf) || !bytes.Equal(buf, payload) {
+						results <- fmt.Errorf("concurrent payload mismatch")
+						return
+					}
+				}
+				results <- nil
+			}()
+		}
+		close(start)
+		for i := 0; i < 16; i++ {
+			if err := <-results; err != nil {
+				t.Error(err)
+			}
+		}
+	})
 }
 
 func TestOmniStoreCancelledRequestsAgainstCluster(t *testing.T) {

@@ -349,6 +349,24 @@ func TestOmniStoreFileSystemAgainstCluster(t *testing.T) {
 	if info, err := f.Stat(); err != nil || info.Size() != int64(len(payload)) {
 		t.Fatalf("stat after write: size=%d err=%v", info.Size(), err)
 	}
+	// Read the actual backend, not the file cache, to capture immutable IDs.
+	before, more, _, err := objStore.List(ctx, "chunks/", "", "", "", 100, false)
+	if err != nil || more || len(before) < 2 {
+		t.Fatalf("persisted file chunks: count=%d more=%v err=%v", len(before), more, err)
+	}
+	oldBlocks := make(map[string][]byte)
+	for _, block := range before {
+		r, err := objStore.Get(ctx, block.Key(), 0, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(r)
+		_ = r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldBlocks[block.Key()] = data
+	}
 
 	tail := make([]byte, 48)
 	if n, err := f.Pread(ctx, tail, tailOffset); err != nil || n != len(tail) {
@@ -356,6 +374,43 @@ func TestOmniStoreFileSystemAgainstCluster(t *testing.T) {
 	}
 	if !bytes.Equal(tail, payload[tailOffset:tailOffset+int64(len(tail))]) {
 		t.Fatal("range read does not match data written to OmniStore")
+	}
+	// Overwriting a file offset must create a new slice, never overwrite an ID.
+	replacement := bytes.Repeat([]byte("COW"), 100)
+	if n, eno := f.Pwrite(ctx, replacement, 17); eno != 0 || n != len(replacement) {
+		t.Fatalf("file overwrite: n=%d err=%s", n, eno)
+	}
+	if eno := f.Fsync(ctx); eno != 0 {
+		t.Fatalf("fsync overwrite: %s", eno)
+	}
+	copy(payload[17:], replacement)
+	after, more, _, err := objStore.List(ctx, "chunks/", "", "", "", 100, false)
+	if err != nil || more {
+		t.Fatalf("list after COW: %v", err)
+	}
+	newIDs := 0
+	for _, block := range after {
+		if _, existed := oldBlocks[block.Key()]; !existed {
+			newIDs++
+		}
+	}
+	if newIDs == 0 {
+		t.Fatal("file overwrite did not create a new immutable block")
+	}
+	for key, want := range oldBlocks {
+		r, err := objStore.Get(ctx, key, 0, -1)
+		if err != nil {
+			t.Fatalf("old block %s: %v", key, err)
+		}
+		got, err := io.ReadAll(r)
+		_ = r.Close()
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("COW modified old block %s: %v", key, err)
+		}
+	}
+	got := make([]byte, len(payload))
+	if n, err := f.Pread(ctx, got, 0); err != nil || n != len(got) || !bytes.Equal(got, payload) {
+		t.Fatalf("file read after COW overwrite: n=%d err=%v", n, err)
 	}
 
 	if eno := f.Truncate(ctx, 1234); eno != 0 {
