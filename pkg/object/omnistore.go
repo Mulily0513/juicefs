@@ -384,6 +384,7 @@ func newOmniStore(endpoint, _accessKey, _secretKey, _token string) (ObjectStorag
 		Monitors: parsed.monitors, PoolID: parsed.poolID,
 		RequestTimeout: 60 * time.Second, MaxRetries: 5,
 		ConnectionsPerOSD: connections,
+		DataTransport:     os.Getenv("OMNISTORE_SDK_DATA_TRANSPORT"),
 	}
 	if metrics != nil {
 		cfg.MetricsRegisterer = metrics.registry

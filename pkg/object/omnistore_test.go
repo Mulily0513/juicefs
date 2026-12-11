@@ -656,6 +656,14 @@ func TestOmniStorePutBufferLifetime(t *testing.T) {
 	}
 }
 
+func TestOmniStoreRejectsUnknownDataTransport(t *testing.T) {
+	t.Setenv("OMNISTORE_SDK_DATA_TRANSPORT", "unknown")
+	storage, err := CreateStorage("omnistore", "omnistore:///?mon=127.0.0.1&pool-id=2", "", "", "")
+	if storage != nil || !errors.Is(err, omnistore.ErrInvalidArgument) {
+		t.Fatalf("unexpected storage=%v error=%v", storage, err)
+	}
+}
+
 func TestOmniStoreAgainstCluster(t *testing.T) {
 	endpoint := os.Getenv("OMNISTORE_JUICEFS_ENDPOINT")
 	if endpoint == "" {
@@ -680,6 +688,7 @@ func TestOmniStoreAgainstCluster(t *testing.T) {
 		}
 		reader, err := omnistore.New(omnistore.Config{
 			Monitors: parsed.monitors, PoolID: parsed.poolID,
+			DataTransport:  os.Getenv("OMNISTORE_SDK_DATA_TRANSPORT"),
 			RequestTimeout: 10 * time.Second, MaxRetries: 0,
 		})
 		if err != nil {
