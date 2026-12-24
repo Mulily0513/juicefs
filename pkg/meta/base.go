@@ -73,6 +73,7 @@ func checkInodeName(name string) syscall.Errno {
 }
 
 type engine interface {
+	Name() string
 	// Get the value of counter name.
 	getCounter(name string) (int64, error)
 	// Increase counter name by value. Do not use this if value is 0, use getCounter instead.
@@ -96,7 +97,8 @@ type engine interface {
 	doDeleteFileData(inode Ino, length uint64)
 	doCleanupSlices(ctx Context, count *uint64) error
 	doCleanupDelayedSlices(ctx Context, edge int64) (int, error)
-	doDeleteSlice(id uint64, size uint32) error
+	doDeleteSlice(id uint64, size uint32, blocks []byte) error
+	doReadPhysicalReclaim(ctx Context, id uint64, size uint32) ([]byte, error)
 
 	doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, ino Ino, attr *Attr, cmode uint8, cumask uint16, top bool) syscall.Errno
 	doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries []*Entry, cmode uint8, cumask uint16, result *batchCloneResult) syscall.Errno
@@ -130,11 +132,12 @@ type engine interface {
 	doRepair(ctx Context, inode Ino, attr *Attr) syscall.Errno
 	doTouchAtime(ctx Context, inode Ino, attr *Attr, ts time.Time) (bool, error)
 	doRead(ctx Context, inode Ino, indx uint32) ([]*slice, syscall.Errno)
+	doReadPhysicalBlocks(ctx Context, ids []uint64) ([][]byte, error)
 	doList(ctx Context, inode Ino) ([]*slice, syscall.Errno)
-	doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno
+	doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, blocks []byte, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno
 	doTruncate(ctx Context, inode Ino, flags uint8, length uint64, delta *dirStat, attr *Attr, skipPermCheck bool) syscall.Errno
 	doFallocate(ctx Context, inode Ino, mode uint8, off uint64, size uint64, delta *dirStat, attr *Attr) syscall.Errno
-	doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*slice, skipped int, pos uint32, id uint64, size uint32, delayed []byte) syscall.Errno
+	doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*slice, skipped int, pos uint32, id uint64, size uint32, delayed, blocks []byte) syscall.Errno
 
 	doGetParents(ctx Context, inode Ino) map[Ino]int
 	doUpdateDirStat(ctx Context, batch map[Ino]dirStat) error
@@ -730,6 +733,14 @@ func (m *baseMeta) Load(checkVersion bool) (*Format, error) {
 	if format.Tiers == nil {
 		format.Tiers = object.NewTiers(format.StorageClass)
 	}
+	if err = format.ValidateOmniPhysical(m.en.Name()); err != nil {
+		return nil, err
+	}
+	if old := m.getFormat(); old != nil {
+		if err = format.checkPhysicalBinding(old); err != nil {
+			return nil, err
+		}
+	}
 	m.setFormat(format)
 	return format, nil
 }
@@ -1004,6 +1015,9 @@ func (m *baseMeta) FlushSession() {
 }
 
 func (m *baseMeta) Init(format *Format, force bool) error {
+	if err := format.ValidateOmniPhysical(m.en.Name()); err != nil {
+		return err
+	}
 	return m.en.doInit(format, force)
 }
 
@@ -2179,7 +2193,30 @@ func (m *baseMeta) Close(ctx Context, inode Ino) syscall.Errno {
 }
 
 func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time) syscall.Errno {
+	if slice.Id != 0 && m.getFormat().IsOmniPhysical() {
+		return syscall.EINVAL
+	}
+	return m.write(ctx, inode, indx, off, slice, nil, mtime)
+}
+
+func (m *baseMeta) write(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, blocks []uint64, mtime time.Time) syscall.Errno {
+	return m.writeSlice(ctx, inode, indx, off, slice, blocks, nil, mtime)
+}
+
+func (m *baseMeta) writeSlice(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, blocks []uint64, pending []byte, mtime time.Time) syscall.Errno {
 	defer m.timeit("Write", time.Now())
+	var blockMap []byte
+	if blocks != nil {
+		blockKiB := m.getFormat().BlockSize
+		if blockKiB < 1 || blockKiB > 4096 || uint64(off)+uint64(slice.Len) > ChunkSize {
+			return syscall.EINVAL
+		}
+		var st syscall.Errno
+		blockMap, st = marshalPhysicalBlocks(slice, uint32(blockKiB)*1024, blocks)
+		if st != 0 {
+			return st
+		}
+	}
 	f := m.of.find(inode)
 	if f != nil {
 		f.Lock()
@@ -2189,7 +2226,14 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 	var numSlices int
 	var delta dirStat
 	var attr Attr
-	st := m.en.doWrite(ctx, inode, indx, off, slice, mtime, &numSlices, &delta, &attr)
+	var st syscall.Errno
+	if pending == nil {
+		st = m.en.doWrite(ctx, inode, indx, off, slice, blockMap, mtime, &numSlices, &delta, &attr)
+	} else if engine, ok := m.en.(*kvMeta); ok {
+		st = engine.doWritePending(ctx, inode, slice, pending, mtime, &numSlices, &delta, &attr)
+	} else {
+		st = syscall.ENOTSUP
+	}
 	if st == 0 {
 		m.updateParentStat(ctx, inode, attr.Parent, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
@@ -2887,7 +2931,25 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 		}
 		tierID = int(attr.Tier)
 	}
-	err := m.newMsg(CompactChunk, slices, id, uint8(tierID))
+	var blockMap []byte
+	var err error
+	if m.getFormat().IsOmniPhysical() {
+		maps, status := m.ReadSliceStorage(Background(), slices)
+		if status != 0 {
+			logger.Warnf("resolve physical blocks for compaction %d:%d: %s", inode, indx, status)
+			return
+		}
+		var blocks []uint64
+		err = m.newMsg(CompactPhysicalChunk, slices, id, uint8(tierID), maps, &blocks)
+		if err == nil {
+			blockMap, status = marshalPhysicalBlocks(Slice{Id: id, Size: size, Len: size}, uint32(m.getFormat().BlockSize)*1024, blocks)
+			if status != 0 {
+				err = status
+			}
+		}
+	} else {
+		err = m.newMsg(CompactChunk, slices, id, uint8(tierID))
+	}
 	if err != nil {
 		if !strings.Contains(err.Error(), "not exist") && !strings.Contains(err.Error(), "not found") {
 			logger.Warnf("compact %d %d with %d slices: %s", inode, indx, len(compacted), err)
@@ -2909,13 +2971,17 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 	for _, s := range ss {
 		origin = append(origin, marshalSlice(s.pos, s.id, s.size, s.off, s.len)...)
 	}
-	st = m.en.doCompactChunk(inode, indx, origin, compacted, skipped, pos, id, size, dsbuf)
-	if st == syscall.EINVAL {
+	st = m.en.doCompactChunk(inode, indx, origin, compacted, skipped, pos, id, size, dsbuf, blockMap)
+	if st == syscall.EINVAL && blockMap == nil {
 		logger.Infof("compaction for %d:%d is wasted, delete slice %d (%d bytes)", inode, indx, id, size)
 		m.deleteSlice(id, size)
 	} else if st == 0 {
 		m.of.InvalidateChunk(inode, indx)
 	} else {
+		if blockMap != nil {
+			logger.Warnf("compact %d %d: %s; physical blocks of slice %d (%d bytes) retained pending safe reclamation", inode, indx, st, id, size)
+			return
+		}
 		logger.Warnf("compact %d %d: %s; slice %d (%d bytes) may be orphaned, will be cleaned by gc",
 			inode, indx, st, id, size)
 	}
@@ -3005,11 +3071,17 @@ func (m *baseMeta) tryDeleteFileData(inode Ino, length uint64, force bool) {
 }
 
 func (m *baseMeta) deleteSlice_(id uint64, size uint32) {
+	if m.getFormat().IsOmniPhysical() {
+		if err := m.reclaimPhysicalSlice(id, size); err != nil {
+			logger.Warnf("Reclaim physical blocks of slice %d (%d bytes): %s", id, size, err)
+		}
+		return
+	}
 	if err := m.newMsg(DeleteSlice, id, size); err != nil {
 		logger.Warnf("Delete data blocks of slice %d (%d bytes): %s", id, size, err)
 		return
 	}
-	if err := m.en.doDeleteSlice(id, size); err != nil {
+	if err := m.en.doDeleteSlice(id, size, nil); err != nil {
 		logger.Errorf("Delete meta entry of slice %d (%d bytes): %s", id, size, err)
 	}
 }
@@ -3979,6 +4051,9 @@ func (h *dirHandler) Close() {
 }
 
 func (m *baseMeta) DumpMetaV2(ctx Context, w io.Writer, opt *DumpOption) error {
+	if err := m.getFormat().checkBackupLayout(); err != nil {
+		return err
+	}
 	opt = opt.check()
 
 	bak := newBakFormat()
@@ -4077,6 +4152,9 @@ func (m *baseMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 	bak := &BakFormat{}
 	for {
 		seg, err := bak.ReadSegment(r)
+		if err == nil {
+			err = seg.checkLoadLayout()
+		}
 		if err != nil {
 			if errors.Is(err, errBakEOF) {
 				close(taskCh)

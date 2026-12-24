@@ -557,7 +557,10 @@ func (m *dbMeta) Name() string {
 	return name
 }
 
-func (m *dbMeta) doDeleteSlice(id uint64, size uint32) error {
+func (m *dbMeta) doDeleteSlice(id uint64, size uint32, blocks []byte) error {
+	if blocks != nil {
+		return syscall.ENOTSUP
+	}
 	return m.txn(func(s *xorm.Session) error {
 		_, err := s.Delete(&sliceRef{Id: id})
 		if err == nil {
@@ -3363,7 +3366,10 @@ func (m *dbMeta) doList(ctx Context, inode Ino) ([]*slice, syscall.Errno) {
 	return slices, 0
 }
 
-func (m *dbMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno {
+func (m *dbMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, blocks []byte, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno {
+	if blocks != nil {
+		return syscall.ENOTSUP
+	}
 	return errno(m.txn(func(s *xorm.Session) error {
 		*delta = dirStat{}
 		nodeAttr := node{Inode: inode}
@@ -3872,7 +3878,10 @@ func (m *dbMeta) doCleanupDelayedSlices(ctx Context, edge int64) (int, error) {
 	return count, nil
 }
 
-func (m *dbMeta) doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*slice, skipped int, pos uint32, id uint64, size uint32, delayed []byte) syscall.Errno {
+func (m *dbMeta) doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*slice, skipped int, pos uint32, id uint64, size uint32, delayed, blocks []byte) syscall.Errno {
+	if blocks != nil {
+		return syscall.ENOTSUP
+	}
 	st := errno(m.txn(func(s *xorm.Session) error {
 		var c2 = chunk{Inode: inode, Indx: indx}
 		_, err := s.ForUpdate().MustCols("indx").Get(&c2)

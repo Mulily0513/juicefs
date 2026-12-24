@@ -41,7 +41,8 @@ var PutInplace bool
 
 type filestore struct {
 	DefaultObjectStorage
-	root string
+	root          string
+	packingSource bool
 }
 
 func (d *filestore) Symlink(oldName, newName string) error {
@@ -111,7 +112,20 @@ func (d *filestore) Head(ctx context.Context, key string) (Object, error) {
 			return nil, err
 		}
 	}
-	return toFile(key, fi, isSymlink, getOwnerGroup), nil
+	return d.listedFile(key, fi, isSymlink), nil
+}
+
+type packingSourceFile struct {
+	*file
+	info fs.FileInfo
+}
+
+func (d *filestore) listedFile(key string, info fs.FileInfo, isSymlink bool) Object {
+	object := toFile(key, info, isSymlink, getOwnerGroup)
+	if d.packingSource && !isSymlink && info.Mode().IsRegular() {
+		return &packingSourceFile{file: object, info: info}
+	}
+	return object
 }
 
 func toFile(key string, fi fs.FileInfo, isSymlink bool, ownerGetter func(fs.FileInfo) (string, string)) *file {
@@ -369,8 +383,7 @@ func (d *filestore) List(ctx context.Context, prefix, marker, token, delimiter s
 			continue
 		}
 		info := e.Info()
-		f := toFile(key, info, e.isSymlink, getOwnerGroup)
-		objs = append(objs, f)
+		objs = append(objs, d.listedFile(key, info, e.isSymlink))
 		if len(objs) == int(limit) {
 			break
 		}

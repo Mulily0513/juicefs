@@ -118,9 +118,13 @@ func (c *CacheFiller) cacheFile(ctx meta.Context, action CacheAction, resp *Cach
 		}
 
 		var handler sliceHandler
+		physical, _ := c.store.(chunk.PhysicalChunkStore)
 		switch action {
 		case WarmupCache:
-			handler = func(s meta.Slice, parts []chunk.Range) error {
+			handler = func(s meta.Slice, parts []chunk.Range, blocks []uint64) error {
+				if physical != nil {
+					return physical.FillPhysicalCache(ctx, s.Size, blocks, parts)
+				}
 				return c.store.FillCache(s.Id, s.Size, parts)
 			}
 
@@ -131,7 +135,10 @@ func (c *CacheFiller) cacheFile(ctx meta.Context, action CacheAction, resp *Cach
 				_ = c.meta.Close(ctx, f.ino)
 			}
 		case EvictCache:
-			handler = func(s meta.Slice, parts []chunk.Range) error {
+			handler = func(s meta.Slice, parts []chunk.Range, blocks []uint64) error {
+				if physical != nil {
+					return physical.EvictPhysicalCache(s.Size, blocks, parts)
+				}
 				return c.store.EvictCache(s.Id, s.Size, parts)
 			}
 		case CheckCache:
@@ -144,12 +151,16 @@ func (c *CacheFiller) cacheFile(ctx meta.Context, action CacheAction, resp *Cach
 					atomic.AddUint64(&resp.MissBytes, uint64(size))
 				}
 			}
-			handler = func(s meta.Slice, parts []chunk.Range) error {
+			handler = func(s meta.Slice, parts []chunk.Range, blocks []uint64) error {
+				if physical != nil {
+					return physical.CheckPhysicalCache(s.Size, blocks, parts, blockHandler)
+				}
 				return c.store.CheckCache(s.Id, s.Size, parts, blockHandler)
 			}
 		}
 
 		iter := newSliceIterator(ctx, c.meta, f.ino, f.size, resp, f.ranges)
+		iter.physical = physical != nil
 		err := iter.Iterate(handler, concurrent)
 		if err != nil {
 			logger.Errorf("%s error : %s", action, err)
@@ -357,10 +368,12 @@ type sliceIterator struct {
 	nextSliceIndex uint64
 	sliceOffset    uint64 // offset within chunk
 	slices         []meta.Slice
+	physical       bool
+	blocks         map[uint64][]uint64
 	ranges         []ByteRange // optional byte ranges for filtering
 }
 
-type sliceHandler func(s meta.Slice, parts []chunk.Range) error
+type sliceHandler func(s meta.Slice, parts []chunk.Range, blocks []uint64) error
 
 func (iter *sliceIterator) overlapsRange(start, end uint64) bool {
 	if len(iter.ranges) == 0 {
@@ -403,6 +416,19 @@ func (iter *sliceIterator) hasNext() bool {
 			logger.Error(iter.err)
 			return false
 		}
+		if iter.physical {
+			maps, status := iter.mClient.ReadSliceStorage(iter.ctx, iter.slices)
+			if status != 0 {
+				iter.err = fmt.Errorf("get physical blocks of inode %d index %d: %w", iter.ino, iter.nextChunkIndex, status)
+				return false
+			}
+			iter.blocks = make(map[uint64][]uint64, len(maps))
+			for id, backing := range maps {
+				if backing.SharedSize == 0 {
+					iter.blocks[id] = backing.Blocks
+				}
+			}
+		}
 		iter.nextChunkIndex++
 	}
 
@@ -442,9 +468,18 @@ func (iter *sliceIterator) Iterate(handler sliceHandler, concurrent chan token) 
 		return fmt.Errorf("handler not set")
 	}
 	var wg sync.WaitGroup
+	var firstError error
+	var errorOnce sync.Once
+	process := func(slice meta.Slice, parts []chunk.Range, blocks []uint64) {
+		if err := handler(slice, parts, blocks); err != nil {
+			errorOnce.Do(func() {
+				firstError = fmt.Errorf("inode %d slice %d : %w", iter.ino, slice.Id, err)
+			})
+		}
+	}
 	for iter.hasNext() {
 		s, parts := iter.next()
-		if len(parts) == 0 {
+		if len(parts) == 0 || (iter.physical && len(iter.blocks[s.Id]) == 0) {
 			continue
 		}
 		var bytes uint64
@@ -453,6 +488,7 @@ func (iter *sliceIterator) Iterate(handler sliceHandler, concurrent chan token) 
 		}
 		atomic.AddUint64(&iter.stat.SliceCount, 1)
 		atomic.AddUint64(&iter.stat.TotalBytes, bytes)
+		blocks := iter.blocks[s.Id]
 
 		select {
 		case concurrent <- token{}:
@@ -462,17 +498,16 @@ func (iter *sliceIterator) Iterate(handler sliceHandler, concurrent chan token) 
 					<-concurrent
 					wg.Done()
 				}()
-				if err := handler(s, parts); err != nil {
-					iter.err = fmt.Errorf("inode %d slice %d : %w", iter.ino, s.Id, err)
-				}
+				process(s, parts, blocks)
 			}()
 		default:
-			if err := handler(s, parts); err != nil {
-				iter.err = fmt.Errorf("inode %d slice %d : %w", iter.ino, s.Id, err)
-			}
+			process(s, parts, blocks)
 		}
 	}
 	wg.Wait()
+	if iter.err == nil {
+		return firstError
+	}
 	return iter.err
 }
 

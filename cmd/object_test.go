@@ -196,7 +196,7 @@ func TestJFS(t *testing.T) {
 		t.Fatalf("initialize  failed: %s", err)
 	}
 
-	jstore := &juiceFS{object.DefaultObjectStorage{}, "test", uint16(utils.GetUmask()), jfs}
+	jstore := &juiceFS{name: "test", umask: uint16(utils.GetUmask()), jfs: jfs}
 	testFileSystem(t, jstore)
 	testFileSystem(t, object.WithPrefix(jstore, "unittest/"))
 }

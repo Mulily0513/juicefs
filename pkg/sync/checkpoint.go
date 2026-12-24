@@ -187,6 +187,9 @@ func generateCheckpointKey(src, dst string, config *Config) string {
 		fmt.Fprintf(h, "|%s|%s", config.Start, config.End)
 		fmt.Fprintf(h, "|%v|%v", config.DeleteSrc, config.DeleteDst)
 		fmt.Fprintf(h, "|%v|%v|%v|%v", config.Update, config.ForceUpdate, config.Existing, config.IgnoreExisting)
+		if config.PackSmallFiles {
+			fmt.Fprint(h, "|pack-small-files")
+		}
 		fmt.Fprintf(h, "|%v|%v|%v|%v", config.Links, config.CheckAll, config.CheckNew, config.CheckChange)
 		fmt.Fprintf(h, "|%v|%v", config.Perms, config.Dirs)
 		fmt.Fprintf(h, "|%d|%d|%s|%s", config.MaxSize, config.MinSize, config.MaxAge, config.MinAge)
@@ -330,6 +333,10 @@ func (m *CheckpointManager) ValidateConfig(current *Config) bool {
 		return false
 	}
 
+	if old.PackSmallFiles != current.PackSmallFiles {
+		logger.Warn("Checkpoint config mismatch: small-file packing")
+		return false
+	}
 	if old.Update != current.Update || old.ForceUpdate != current.ForceUpdate ||
 		old.Existing != current.Existing || old.IgnoreExisting != current.IgnoreExisting {
 		logger.Warnf("Checkpoint config mismatch: update strategy, old: %v/%v/%v/%v, current: %v/%v/%v/%v", old.Update, old.ForceUpdate, old.Existing, old.IgnoreExisting, current.Update, current.ForceUpdate, current.Existing, current.IgnoreExisting)

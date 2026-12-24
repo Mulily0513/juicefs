@@ -156,6 +156,14 @@ func formatFlags() []cli.Flag {
 			Value: "4M",
 			Usage: "size of block in KiB",
 		},
+		&cli.BoolFlag{
+			Name:  "omni-packing",
+			Usage: "create a new TiKV-backed Omni volume with the small-file packing layout",
+		},
+		&cli.StringFlag{
+			Name:  "omni-pending-max-bytes",
+			Usage: "enable TiKV staging on a new --omni-packing volume with this maximum pending capacity (e.g. 64M)",
+		},
 		&cli.StringFlag{
 			Name:  "compress",
 			Value: "none",
@@ -234,6 +242,12 @@ func fixObjectSize(s uint64) uint64 {
 }
 
 func createStorage(format meta.Format) (object.ObjectStorage, error) {
+	if format.IsOmniPhysical() {
+		return nil, fmt.Errorf("Omni physical volumes cannot use the string-key object storage API")
+	}
+	if strings.EqualFold(format.Storage, "omnistore") {
+		return nil, fmt.Errorf("legacy Omni volumes are not supported; create a new Omni physical volume")
+	}
 	if err := format.Decrypt(); err != nil {
 		return nil, fmt.Errorf("format decrypt: %s", err)
 	}
@@ -453,8 +467,15 @@ func format(c *cli.Context) error {
 	}
 
 	var create, encrypted bool
+	pendingMaxBytes, err := omniPendingCapacity(c)
+	if err != nil {
+		return err
+	}
 	format, err := m.Load(false)
 	if err == nil {
+		if err := checkExistingOmniFormat(c, format); err != nil {
+			return err
+		}
 		if c.Bool("no-update") {
 			return nil
 		}
@@ -526,7 +547,7 @@ func format(c *cli.Context) error {
 			TrashDays:        c.Int("trash-days"),
 			DirStats:         true,
 			UserGroupQuota:   false,
-			MetaVersion:      meta.MaxVersion,
+			MetaVersion:      meta.DefaultMetaVersion,
 			MinClientVersion: "1.1.0-A",
 			EnableACL:        c.Bool("enable-acl"),
 			RangerRestUrl:    c.String("ranger-rest-url"),
@@ -577,6 +598,9 @@ func format(c *cli.Context) error {
 		}
 	}
 
+	if handled, err := formatOmniVolume(c, m, format, create, pendingMaxBytes); handled {
+		return err
+	}
 	blob, err := createStorage(*format)
 	if err != nil {
 		logger.Fatalf("object storage: %s", err)

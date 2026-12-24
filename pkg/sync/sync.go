@@ -985,7 +985,7 @@ func doCopyMultiple(src, dst object.ObjectStorage, key string, size int64, mtime
 			dst.AbortUpload(ctx, key, upload.UploadID)
 			uploads.FinishMultipartUpload(key)
 		}
-		return 0, fmt.Errorf("multipart: %s", err)
+		return 0, fmt.Errorf("multipart: %w", err)
 	}
 	if uploads != nil {
 		uploads.FinishMultipartUpload(key)
@@ -1099,7 +1099,7 @@ func fetchTask(tasks chan object.Object) (t object.Object, done func()) {
 	}
 }
 
-func worker(tasks chan object.Object, src, dst object.ObjectStorage, config *Config, checkpointMgr *CheckpointManager, uploads multipartUploads) {
+func worker(tasks chan object.Object, src, dst object.ObjectStorage, config *Config, checkpointMgr *CheckpointManager, uploads multipartUploads, bulk *bulkPacking) {
 	for {
 		obj, done := fetchTask(tasks)
 		if obj == nil {
@@ -1168,6 +1168,12 @@ func worker(tasks chan object.Object, src, dst object.ObjectStorage, config *Con
 				copied.Increment()
 				copiedBytes.IncrInt64(obj.Size())
 				break
+			}
+			if submitPackedTask(bulk, obj, func(err error) {
+				finishPackedTask(obj, err, checkpointMgr, config)
+				done()
+			}) {
+				continue
 			}
 			var err error
 			var srcChksum uint32
@@ -2099,6 +2105,10 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 
 // Sync syncs all the keys between to object storage
 func Sync(src, dst object.ObjectStorage, config *Config) error {
+	bulk, err := startBulkPacking(src, config)
+	if err != nil {
+		return err
+	}
 	var checkpointMgr *CheckpointManager
 	var checkpoint *Checkpoint
 	var uploads multipartUploads
@@ -2106,7 +2116,11 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 
 	if config.EnableCheckpoint {
 		if config.Manager == "" {
-			checkpointMgr = NewCheckpointManager(src, dst, config)
+			checkpointDst := dst
+			if config.CheckpointStorage != nil {
+				checkpointDst = config.CheckpointStorage
+			}
+			checkpointMgr = NewCheckpointManager(src, checkpointDst, config)
 			uploads = checkpointMgr
 			if config.CheckpointForceReset {
 				if err := checkpointMgr.DeleteCheckpoint(); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -2353,7 +2367,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			worker(tasks, src, dst, config, checkpointMgr, uploads)
+			worker(tasks, src, dst, config, checkpointMgr, uploads, bulk)
 		}()
 	}
 
@@ -2361,6 +2375,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		config.rules = parseIncludeRules(os.Args)
 	}
 
+	var producerErr error
 	if config.Manager == "" {
 		if len(config.Workers) > 0 {
 			addr, err := startManager(config, tasks, checkpointMgr)
@@ -2387,7 +2402,10 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			err = startProducer(tasks, src, dst, "", config.ListDepth, config, checkpointMgr)
 		}
 		if err != nil {
-			return err
+			if bulk == nil {
+				return err
+			}
+			producerErr = err
 		}
 		close(tasks)
 	} else {
@@ -2400,9 +2418,13 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		}()
 	}
 	wg.Wait()
+	packingErr := bulk.Close()
 
 	if checkpointMgr != nil {
 		checkpointMgr.Stop()
+	}
+	if producerErr != nil || packingErr != nil {
+		return errors.Join(producerErr, packingErr)
 	}
 
 	if config.Manager == "" {

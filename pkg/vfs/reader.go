@@ -810,7 +810,7 @@ func (r *dataReader) Invalidate(inode Ino, off, length uint64) {
 	})
 }
 
-func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.Page, off int) error {
+func readSlice(ctx context.Context, store chunk.ChunkStore, s *meta.Slice, page *chunk.Page, off int, backing meta.SliceStorage) error {
 	buf := page.Data
 	read := 0
 	if s.Id == 0 {
@@ -821,12 +821,24 @@ func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.P
 		return nil
 	}
 
-	reader := r.store.NewReader(s.Id, int(s.Size))
+	var reader chunk.Reader
+	if physical, ok := store.(chunk.PhysicalChunkStore); ok {
+		var err error
+		reader, off, err = omniSliceReader(physical, s, buf, off, backing)
+		if err != nil || reader == nil {
+			return err
+		}
+	} else {
+		reader = store.NewReader(s.Id, int(s.Size))
+	}
 	for read < len(buf) {
 		p := page.Slice(read, len(buf)-read)
 		n, err := reader.ReadAt(ctx, p, off+int(s.Off))
 		p.Release()
-		if n == 0 && err != nil {
+		if n == 0 {
+			if err == nil {
+				err = syscall.EIO
+			}
 			logger.Warningf("fail to read sliceId %d (off:%d, size:%d, clen: %d, inode: %d): %s",
 				s.Id, off+int(s.Off), len(buf)-read, s.Size, ctx.Value(meta.CtxKey("inode")), err)
 			return err
@@ -838,8 +850,12 @@ func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.P
 }
 
 func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32) int {
+	maps, status := r.omniSliceMaps(ctx, slices, offset, len(page.Data))
+	if status != 0 {
+		return 0
+	}
 	if len(slices) > 16 {
-		return r.readManySlices(ctx, page, slices, offset)
+		return r.readManySlices(ctx, page, slices, offset, maps)
 	}
 	read := 0
 	var pos uint32
@@ -852,7 +868,7 @@ func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.S
 			toread := min(size-read, int(pos+slices[i].Len-offset))
 			go func(s *meta.Slice, p *chunk.Page, off, pos uint32) {
 				defer p.Release()
-				errs <- r.readSlice(ctx, s, p, int(off))
+				errs <- readSlice(ctx, r.store, s, p, int(off), maps[s.Id])
 			}(&slices[i], page.Slice(read, toread), offset-pos, pos)
 			read += toread
 			offset += uint32(toread)
@@ -878,7 +894,7 @@ func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.S
 	return read
 }
 
-func (r *dataReader) readManySlices(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32) int {
+func (r *dataReader) readManySlices(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32, maps map[uint64]meta.SliceStorage) int {
 	read := 0
 	var pos uint32
 	var err error
@@ -907,7 +923,7 @@ SLICES:
 			}
 			go func(s *meta.Slice, p *chunk.Page, off int, pos uint32) {
 				defer p.Release()
-				errs <- r.readSlice(ctx, s, p, off)
+				errs <- readSlice(ctx, r.store, s, p, off, maps[s.Id])
 				<-concurrency
 			}(&slices[i], page.Slice(read, toread), int(offset-pos), pos)
 

@@ -765,6 +765,9 @@ func (m *kvMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 	bak := &BakFormat{}
 	for {
 		seg, err := bak.ReadSegment(r)
+		if err == nil {
+			err = seg.checkLoadLayout()
+		}
 		if err != nil {
 			if errors.Is(err, errBakEOF) {
 				close(taskCh)

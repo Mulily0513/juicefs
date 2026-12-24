@@ -42,6 +42,20 @@ type Range struct {
 	Len uint32
 }
 
+type PhysicalWriter interface {
+	Writer
+	PhysicalBlocks() ([]uint64, error)
+}
+
+type PhysicalChunkStore interface {
+	ChunkStore
+	NewPhysicalReader(length int, blocks []uint64) Reader
+	FillPhysicalCache(ctx context.Context, size uint32, blocks []uint64, parts []Range) error
+	EvictPhysicalCache(size uint32, blocks []uint64, parts []Range) error
+	CheckPhysicalCache(size uint32, blocks []uint64, parts []Range, handler func(bool, string, int)) error
+	RemovePhysicalBlocks(ctx context.Context, blocks []uint64) error
+}
+
 type ChunkStore interface {
 	NewReader(id uint64, length int) Reader
 	NewWriter(id uint64, tierID uint8) Writer

@@ -17,7 +17,7 @@
 package vfs
 
 import (
-	"context"
+	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
@@ -34,24 +34,15 @@ var (
 	})
 )
 
-func readSlice(store chunk.ChunkStore, s *meta.Slice, page *chunk.Page, off int) error {
-	buf := page.Data
-	read := 0
-	reader := store.NewReader(s.Id, int(s.Size))
-	for read < len(buf) {
-		p := page.Slice(read, len(buf)-read)
-		n, err := reader.ReadAt(context.Background(), p, off+int(s.Off))
-		p.Release()
-		if n == 0 && err != nil {
-			return err
-		}
-		read += n
-		off += n
+func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id uint64, tierID uint8) error {
+	if _, ok := store.(chunk.PhysicalChunkStore); ok {
+		return syscall.EINVAL
 	}
-	return nil
+	_, err := compact(conf, store, slices, id, tierID, nil)
+	return err
 }
 
-func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id uint64, tierID uint8) error {
+func compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id uint64, tierID uint8, maps map[uint64]meta.SliceStorage) ([]uint64, error) {
 	for utils.AllocMemory()-store.UsedMemory() > int64(conf.BufferSize)*3/2 {
 		time.Sleep(time.Millisecond * 100)
 	}
@@ -64,6 +55,7 @@ func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id 
 
 	writer := store.NewWriter(id, tierID)
 	writer.SetWriteback(false)
+	ctx := meta.Background()
 
 	var pos int
 	for i, s := range slices {
@@ -71,7 +63,7 @@ func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id 
 			_, err := writer.WriteAt(make([]byte, int(s.Len)), int64(pos))
 			if err != nil {
 				writer.Abort()
-				return err
+				return nil, err
 			}
 			pos += int(s.Len)
 			continue
@@ -80,31 +72,39 @@ func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id 
 		for read < int(s.Len) {
 			l := min(conf.BlockSize, int(s.Len)-read)
 			p := chunk.NewOffPage(l)
-			if err := readSlice(store, &slices[i], p, read); err != nil {
+			if err := readSlice(ctx, store, &slices[i], p, read, maps[s.Id]); err != nil {
 				logger.Debugf("can't compact to slice %d, retry later, read %d: %s", id, i, err)
 				p.Release()
 				writer.Abort()
-				return err
+				return nil, err
 			}
 			_, err := writer.WriteAt(p.Data, int64(pos+read))
 			p.Release()
 			if err != nil {
 				logger.Errorf("can't compact to slice %d, retry later, write: %s", id, err)
 				writer.Abort()
-				return err
+				return nil, err
 			}
 			read += l
 			if pos+read >= conf.BlockSize {
 				if err = writer.FlushTo(pos + read); err != nil {
-					panic(err)
+					writer.Abort()
+					return nil, err
 				}
 			}
 		}
 		pos += int(s.Len)
 	}
-	err := writer.Finish(pos)
-	if err != nil {
+	if err := writer.Finish(pos); err != nil {
 		writer.Abort()
+		return nil, err
 	}
-	return err
+	if _, ok := store.(chunk.PhysicalChunkStore); ok {
+		physicalWriter, ok := writer.(chunk.PhysicalWriter)
+		if !ok {
+			return nil, syscall.EIO
+		}
+		return physicalWriter.PhysicalBlocks()
+	}
+	return nil, nil
 }

@@ -49,7 +49,6 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/fuse"
 	"github.com/juicedata/juicefs/pkg/meta"
-	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/version"
 	"github.com/juicedata/juicefs/pkg/vfs"
@@ -934,7 +933,7 @@ func increaseRlimit() {
 	}
 }
 
-func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorage) {
+func installHandler(m meta.Meta, mp string, v *vfs.VFS, closeData func()) {
 	// Go will catch all the signals
 	signal.Ignore(syscall.SIGPIPE)
 	signalChan := make(chan os.Signal, 10)
@@ -955,7 +954,7 @@ func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorag
 						logger.Fatalf("flush buffered data failed: %s", err)
 					}
 					m.FlushSession()
-					object.Shutdown(blob)
+					closeData()
 					logger.Warnf("exit with code 1")
 					os.Exit(1)
 				} else {

@@ -471,7 +471,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 					var cs []meta.Slice
 					_ = v.Meta.Read(ctx, inode, uint32(indx), &cs)
 					for _, c := range cs {
-						if raw {
+						if raw || v.Conf.Format.IsOmniPhysical() {
 							info.Chunks = append(info.Chunks, &chunkSlice{indx, c})
 						} else {
 							for _, o := range CalcObjects(v.Conf.Format, c.Id, c.Size, c.Off, c.Len) {

@@ -58,7 +58,10 @@ $ juicefs gc redis://localhost --compact
 $ juicefs gc redis://localhost --delete
 
 # Use external sort to reduce memory usage on large volumes
-$ juicefs gc redis://localhost --external-sort-dir /tmp/gc-work`,
+$ juicefs gc redis://localhost --external-sort-dir /tmp/gc-work
+
+Omni physical volumes use metadata-directed reclamation only. The command
+does not scan the pool for orphan chunks and does not support external sort.`,
 		Flags: []cli.Flag{
 			&cli.BoolFlag{
 				Name:  "compact",
@@ -86,12 +89,15 @@ func gc(ctx *cli.Context) error {
 	setup(ctx, 1)
 	removePassword(ctx.Args().Get(0))
 	metaConf := meta.DefaultConf()
-	metaConf.MaxDeletes = ctx.Int("threads")
+	metaConf.MaxDeletes = max(ctx.Int("threads"), 0)
 	metaConf.NoBGJob = true
 	m := meta.NewClient(ctx.Args().Get(0), metaConf)
 	format, err := m.Load(true)
 	if err != nil {
 		logger.Fatalf("load setting: %s", err)
+	}
+	if format.IsOmniPhysical() {
+		return gcOmniPhysical(ctx, m, format)
 	}
 	if err = m.NewSession(false); err == nil { // To sync all stats periodically
 		defer m.CloseSession() //nolint:errcheck

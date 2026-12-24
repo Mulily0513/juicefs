@@ -245,7 +245,8 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 	var walk func(string, []Object) error
 	walk = func(prefix string, entries []Object) error {
 		var concurrent = 10
-		var err error
+		stopped := make(chan struct{})
+		defer close(stopped)
 		threads := make([]listThread, concurrent)
 		for c := 0; c < concurrent; c++ {
 			t := &threads[c]
@@ -268,9 +269,11 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 					t.cond.Signal()
 					for t.ready {
 						t.cond.WaitWithTimeout(time.Second)
-						if err != nil {
+						select {
+						case <-stopped:
 							t.Unlock()
 							return
+						default:
 						}
 					}
 					t.Unlock()
@@ -298,7 +301,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				t.cond.WaitWithTimeout(time.Millisecond * 10)
 			}
 			if t.err != nil {
-				err = t.err
+				err := t.err
 				t.Unlock()
 				return err
 			}
@@ -307,7 +310,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				startAfter := t.entries[len(t.entries)-1].Key()
 				more, t.hasMore, t.nextToken, t.err = store.List(ctx, key, startAfter, t.nextToken, "/", 1e9, followLink)
 				if t.err != nil {
-					err = t.err
+					err := t.err
 					t.Unlock()
 					return err
 				}
@@ -319,8 +322,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			t.reset()
 			t.Unlock()
 
-			err = walk(key, children)
-			if err != nil {
+			if err := walk(key, children); err != nil {
 				return err
 			}
 		}

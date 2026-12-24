@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/emmansun/gmsm/sm3"
@@ -97,6 +98,7 @@ type Format struct {
 	DownloadLimit     int64  `json:",omitempty"` // Mbps
 	TrashDays         int
 	MetaVersion       int    `json:",omitempty"`
+	PendingMaxBytes   uint64 `json:",omitempty"`
 	MinClientVersion  string `json:",omitempty"`
 	MaxClientVersion  string `json:",omitempty"`
 	DirStats          bool   `json:",omitempty"`
@@ -113,6 +115,9 @@ type Format struct {
 }
 
 func (f *Format) update(old *Format, force bool) error {
+	if err := f.checkPhysicalBinding(old); err != nil {
+		return err
+	}
 	if force {
 		logger.Warnf("Existing volume will be overwrited: %s", old)
 	} else {
@@ -170,6 +175,9 @@ func (f *Format) String() string {
 func (f *Format) CheckVersion() error {
 	if f.MetaVersion > MaxVersion {
 		return fmt.Errorf("incompatible metadata version: %d; please upgrade the client", f.MetaVersion)
+	}
+	if strings.EqualFold(f.Storage, "omnistore") && !f.IsOmniPhysical() {
+		return fmt.Errorf("legacy Omni volumes are not supported; create a new Omni physical volume")
 	}
 
 	ver := version.GetVersion()

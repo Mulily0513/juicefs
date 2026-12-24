@@ -63,6 +63,8 @@ type sliceWriter struct {
 	notify  *utils.Cond
 	started time.Time
 	lastMod time.Time
+	sparse  bool
+	pending bool
 
 	growing   bool
 	committed bool
@@ -119,6 +121,13 @@ func (s *sliceWriter) flushData() {
 		return
 	}
 	s.length = s.slen
+	if s.preparePending() {
+		return
+	}
+	s.finishPhysical()
+}
+
+func (s *sliceWriter) finishPhysical() {
 	if err := s.writer.Finish(int(s.length)); err != nil {
 		logger.Errorf("upload inode: %v chunk: %v (length: %v) fail: %s", s.chunk.file.inode, s.id, s.length, err)
 
@@ -135,6 +144,7 @@ func (s *sliceWriter) write(ctx meta.Context, off uint32, data []uint8) syscall.
 		logger.Warnf("write inode: %v chunk: %d off: %d %s", s.chunk.file.inode, s.id, off, err)
 		return syscall.EIO
 	}
+	s.sparse = s.sparse || off > s.slen
 	if off+uint32(len(data)) > s.slen {
 		s.slen = off + uint32(len(data))
 	}
@@ -186,6 +196,7 @@ func (c *chunkWriter) findWritableSlice(pos uint32, size uint32) *sliceWriter {
 func (c *chunkWriter) commitThread() {
 	f := c.file
 	defer f.w.free(f)
+	_, physical := f.w.store.(chunk.PhysicalChunkStore)
 	f.Lock()
 
 	// the slices should be committed in the order that are created
@@ -205,16 +216,27 @@ func (c *chunkWriter) commitThread() {
 
 		if err == 0 {
 			var ss = meta.Slice{Id: s.id, Size: s.length, Off: s.soff, Len: s.slen}
-			err = f.w.m.Write(meta.Background(), f.inode, c.indx, s.off, ss, s.lastMod)
+			if s.pending {
+				err = c.commitPendingSlice(s, ss)
+			}
+			if err == 0 && !s.pending {
+				if physical {
+					err = c.commitPhysicalSlice(s, ss)
+				} else {
+					err = f.w.m.Write(meta.Background(), f.inode, c.indx, s.off, ss, s.lastMod)
+				}
+			}
 			f.w.reader.Invalidate(f.inode, uint64(c.indx)*meta.ChunkSize+uint64(s.off), uint64(ss.Len))
 		}
 
 		f.Lock()
 		if err != 0 {
 			if err == syscall.ENOENT || err == syscall.ENOSPC || err == syscall.EDQUOT {
-				go func(id uint64, length int) {
-					_ = f.w.store.Remove(id, length)
-				}(s.id, int(s.length))
+				if !physical {
+					go func(id uint64, length int) {
+						_ = f.w.store.Remove(id, length)
+					}(s.id, int(s.length))
+				}
 			} else {
 				logger.Warnf("write inode:%d error: %s", f.inode, err)
 				err = syscall.EIO

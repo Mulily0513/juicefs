@@ -136,7 +136,10 @@ func (m *kvMeta) Name() string {
 	return m.client.name()
 }
 
-func (m *kvMeta) doDeleteSlice(id uint64, size uint32) error {
+func (m *kvMeta) doDeleteSlice(id uint64, size uint32, blocks []byte) error {
+	if blocks != nil {
+		return m.deletePhysicalSlice(id, size, blocks)
+	}
 	if !m.getFormat().ChangeLog {
 		return m.deleteKeys(m.sliceKey(id, size))
 	}
@@ -512,6 +515,9 @@ func (m *kvMeta) doInit(format *Format, force bool) error {
 		if err != nil {
 			return fmt.Errorf("json: %s", err)
 		}
+		if err = format.update(&old, force); err != nil {
+			return errors.Wrap(err, "update format")
+		}
 		if !old.DirStats && format.DirStats {
 			// remove dir stats as they are outdated
 			var keys [][]byte
@@ -552,9 +558,6 @@ func (m *kvMeta) doInit(format *Format, force bool) error {
 			if err != nil {
 				return errors.Wrap(err, "delete user group quota")
 			}
-		}
-		if err = format.update(&old, force); err != nil {
-			return errors.Wrap(err, "update format")
 		}
 	}
 
@@ -1429,7 +1432,11 @@ func (m *kvMeta) doReadlink(ctx Context, inode Ino, noatime bool) (atime int64, 
 }
 
 func (m *kvMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode, cumask uint16, path string, inode *Ino, attr *Attr) syscall.Errno {
-	return errno(m.txn(ctx, func(tx *kvTxn) error {
+	return errno(m.txn(ctx, m.createNodeTxn(ctx, parent, name, _type, mode, cumask, path, inode, attr, align4K(0)), parent))
+}
+
+func (m *kvMeta) createNodeTxn(ctx Context, parent Ino, name string, _type uint8, mode, cumask uint16, path string, inode *Ino, attr *Attr, space int64) func(*kvTxn) error {
+	return func(tx *kvTxn) error {
 		var pattr Attr
 		rs := tx.gets(m.inodeKey(parent), m.entryKey(parent, name))
 		if rs[0] == nil {
@@ -1437,7 +1444,7 @@ func (m *kvMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode
 		}
 		m.parseAttr(rs[0], &pattr)
 		ihGid := m.inheritGid(ctx, _type, pattr.Gid, pattr.Mode)
-		if m.checkGroupQuota(ctx, uint64(ihGid), align4K(0), 1) {
+		if m.checkGroupQuota(ctx, uint64(ihGid), space, 1) {
 			return syscall.EDQUOT
 		}
 		if pattr.Typ != TypeDirectory {
@@ -1559,7 +1566,7 @@ func (m *kvMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode
 		}
 		m.genLog(tx, now, "CREATE(%d,%s,%d,%d,%d,%d,%d,%s,%s,%t):%d", parent, logEncode2(name), ctx.Uid(), ctx.Gid(), _type, mode, cumask, logEncode2(path), behavior, updateParent, *inode)
 		return nil
-	}, parent))
+	}
 }
 
 func (m *kvMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skipCheckTrash ...bool) syscall.Errno {
@@ -2653,10 +2660,19 @@ func (m *kvMeta) doList(ctx Context, inode Ino) ([]*slice, syscall.Errno) {
 	return slices, 0
 }
 
-func (m *kvMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno {
-	return errno(m.txn(ctx, func(tx *kvTxn) error {
+func (m *kvMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, blocks []byte, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno {
+	return errno(m.doWriteSlice(ctx, inode, indx, off, slice, blocks, false, mtime, numSlices, delta, attr))
+}
+
+func (m *kvMeta) doWriteSlice(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, blocks []byte, pending bool, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) error {
+	var blockKey []byte
+	if blocks != nil {
+		blockKey = m.physicalBlockKey(slice.Id)
+	}
+	return m.txn(ctx, func(tx *kvTxn) error {
 		*delta = dirStat{}
 		*attr = Attr{}
+		*numSlices = 0
 		rs := tx.gets(m.inodeKey(inode), m.chunkKey(inode, indx))
 		if rs[0] == nil {
 			return syscall.ENOENT
@@ -2668,6 +2684,30 @@ func (m *kvMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice 
 		if len(rs[1])%sliceBytes != 0 {
 			logger.Errorf("Invalid chunk value for inode %d indx %d: %d", inode, indx, len(rs[1]))
 			return syscall.EIO
+		}
+		val := marshalSlice(off, slice.Id, slice.Size, slice.Off, slice.Len)
+		if blocks != nil {
+			if current := tx.get(blockKey); current != nil {
+				if pending && bytes.Equal(current, blocks) && bytes.Equal(rs[1], val) {
+					return nil
+				}
+				return syscall.EEXIST
+			}
+		}
+		if pending {
+			if attr.Length != 0 || len(rs[1]) != 0 {
+				return errPendingAdmission
+			}
+			capacity := int64(m.getFormat().PendingMaxBytes)
+			used := parseCounter(tx.get(m.pendingBytesKey()))
+			if used < 0 || used > capacity {
+				return syscall.EIO
+			}
+			if int64(slice.Size) > capacity-used {
+				return errPendingAdmission
+			}
+			tx.set(m.pendingBytesKey(), packCounter(used+int64(slice.Size)))
+			tx.set(m.pendingIndexKey(slice.Id), m.fmtKey(inode, slice.Size))
 		}
 		newleng := uint64(indx)*ChunkSize + uint64(off) + uint64(slice.Len)
 		if newleng > attr.Length {
@@ -2683,20 +2723,25 @@ func (m *kvMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice 
 		attr.Mtimensec = uint32(mtime.Nanosecond())
 		attr.Ctime = now.Unix()
 		attr.Ctimensec = uint32(now.Nanosecond())
-		val := marshalSlice(off, slice.Id, slice.Size, slice.Off, slice.Len)
 		for i := 0; i < len(rs[1]); i += sliceBytes {
 			if bytes.Equal(rs[1][i:i+sliceBytes], val) {
+				if blocks != nil {
+					return syscall.EIO
+				}
 				logger.Warnf("Write same slice for inode %d indx %d sliceId %d", inode, indx, slice.Id)
 				return nil
 			}
 		}
 		val = append(rs[1], val...)
+		if blocks != nil {
+			tx.set(blockKey, blocks)
+		}
 		tx.set(m.inodeKey(inode), m.marshal(attr))
 		tx.set(m.chunkKey(inode, indx), val)
 		*numSlices = len(val) / sliceBytes
 		m.genLog(tx, now, "WRITE(%d,%d,%d,%d,%d,%d,%d):%d", inode, indx, off, slice.Id, slice.Len, attr.Mtime, attr.Mtimensec, *numSlices)
 		return nil
-	}, inode))
+	}, inode)
 }
 
 func (m *kvMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, offOut uint64, size uint64, flags uint32, copied, outLength *uint64) syscall.Errno {
@@ -3116,8 +3161,15 @@ func (m *kvMeta) doCleanupDelayedSlices(ctx Context, edge int64) (int, error) {
 	return count, nil
 }
 
-func (m *kvMeta) doCompactChunk(inode Ino, indx uint32, buf []byte, ss []*slice, skipped int, pos uint32, id uint64, size uint32, delayed []byte) syscall.Errno {
+func (m *kvMeta) doCompactChunk(inode Ino, indx uint32, buf []byte, ss []*slice, skipped int, pos uint32, id uint64, size uint32, delayed, blocks []byte) syscall.Errno {
+	var blockKey []byte
+	if blocks != nil {
+		blockKey = m.physicalBlockKey(id)
+	}
 	st := errno(m.txn(Background(), func(tx *kvTxn) error {
+		if blocks != nil && tx.get(blockKey) != nil {
+			return syscall.EEXIST
+		}
 		buf2 := tx.get(m.chunkKey(inode, indx))
 		if len(buf2) < len(buf) || !bytes.Equal(buf, buf2[:len(buf)]) {
 			logger.Infof("chunk %d:%d was changed %d -> %d", inode, indx, len(buf), len(buf2))
@@ -3125,6 +3177,9 @@ func (m *kvMeta) doCompactChunk(inode Ino, indx uint32, buf []byte, ss []*slice,
 		}
 
 		buf2 = append(append(buf2[:skipped*sliceBytes], marshalSlice(pos, id, size, 0, size)...), buf2[len(buf):]...)
+		if blocks != nil {
+			tx.set(blockKey, blocks)
+		}
 		tx.set(m.chunkKey(inode, indx), buf2)
 		// create the key to tracking it
 		tx.set(m.sliceKey(id, size), make([]byte, 8))
@@ -3143,7 +3198,13 @@ func (m *kvMeta) doCompactChunk(inode Ino, indx uint32, buf []byte, ss []*slice,
 		return nil
 	}, inode)) // less conflicts with `write`
 	// there could be false-negative that the compaction is successful, double-check
-	if st != 0 && st != syscall.EINVAL {
+	if blocks != nil {
+		if st != 0 && st != syscall.EINVAL && st != syscall.EEXIST {
+			if stored, err := m.get(blockKey); err == nil && bytes.Equal(stored, blocks) {
+				st = 0
+			}
+		}
+	} else if st != 0 && st != syscall.EINVAL {
 		refs, e := m.get(m.sliceKey(id, size))
 		if e == nil {
 			if len(refs) > 0 {
@@ -3155,7 +3216,7 @@ func (m *kvMeta) doCompactChunk(inode Ino, indx uint32, buf []byte, ss []*slice,
 		}
 	}
 
-	if st == syscall.EINVAL {
+	if st == syscall.EINVAL && blocks == nil {
 		_ = m.txn(Background(), func(tx *kvTxn) error {
 			tx.incrBy(m.sliceKey(id, size), -1)
 			return nil
@@ -3918,6 +3979,9 @@ func (m *kvMeta) dumpDirFast(inode Ino, tree *DumpedEntry, bw *bufio.Writer, dep
 }
 
 func (m *kvMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, skipTrash bool) (err error) {
+	if err = m.getFormat().checkBackupLayout(); err != nil {
+		return err
+	}
 	defer func() {
 		if p := recover(); p != nil {
 			debug.PrintStack()
@@ -4372,11 +4436,15 @@ func (m *kvMeta) LoadMeta(r io.Reader) error {
 	var aclMaxId uint32
 	dm, counters, parents, refs, err := loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, kv, &aclMaxId) }, nil)
 	if err != nil {
+		close(kv)
+		wg.Wait()
 		return err
 	}
 	m.setFormat(&dm.Setting)
 
 	if err = m.loadDumpedACLs(Background()); err != nil {
+		close(kv)
+		wg.Wait()
 		return err
 	}
 
@@ -4508,21 +4576,25 @@ func (m *kvMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 						return true
 					})
 
-				refKeys := make([][]byte, 0, len(vals))
+				refCounts := make(map[string]int64)
 				for indx := uint32(0); indx <= uint32(attr.Length/ChunkSize); indx++ {
 					if v, ok := vals[string(m.chunkKey(srcIno, indx))]; ok {
 						tx.set(m.chunkKey(ino, indx), v)
 						ss := readSliceBuf(v)
 						for _, s := range ss {
 							if s.id > 0 {
-								refKeys = append(refKeys, m.sliceKey(s.id, s.size))
+								refCounts[string(m.sliceKey(s.id, s.size))]++
 							}
 						}
 					}
 				}
+				refKeys := make([][]byte, 0, len(refCounts))
+				for key := range refCounts {
+					refKeys = append(refKeys, []byte(key))
+				}
 				refs := tx.gets(refKeys...)
-				for i := range refKeys {
-					tx.set(refKeys[i], packCounter(parseCounter(refs[i])+1))
+				for idx, key := range refKeys {
+					tx.set(key, packCounter(parseCounter(refs[idx])+refCounts[string(key)]))
 				}
 			}
 		case TypeSymlink:

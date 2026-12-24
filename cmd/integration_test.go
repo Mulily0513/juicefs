@@ -18,8 +18,10 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,12 +35,41 @@ const webdavMeta = "redis://127.0.0.1:6379/15"
 const webdavVolume = "webdav-volume"
 const webdavAddr = "localhost:9009"
 
+// integrationStorageBucket allows the integration fixture to exercise a real
+// object backend without changing the default local-file test behavior. It is
+// intentionally test-only: production commands still receive their storage
+// configuration from the volume format.
+func integrationStorageBucket(fallback string) string {
+	if endpoint := os.Getenv("OMNISTORE_JUICEFS_CMD_ENDPOINT"); endpoint != "" {
+		return endpoint
+	}
+	return fallback
+}
+
+func integrationStorageFlags(fallback string) []string {
+	if os.Getenv("OMNISTORE_JUICEFS_CMD_ENDPOINT") != "" {
+		return []string{"--storage", "omnistore", "--bucket", integrationStorageBucket(fallback)}
+	}
+	return []string{"--bucket", fallback}
+}
+
+func integrationMetadataURL(db int, fallback string) string {
+	if base := os.Getenv("OMNISTORE_JUICEFS_CMD_METADATA"); base != "" {
+		return strings.TrimRight(base, "/") + "/" + fmt.Sprint(db)
+	}
+	return fallback
+}
+
 func startGateway(t *testing.T) {
-	opt, _ := redis.ParseURL(gatewayMeta)
+	metadata := integrationMetadataURL(14, gatewayMeta)
+	opt, _ := redis.ParseURL(metadata)
 	rdb := redis.NewClient(opt)
 	_ = rdb.FlushDB(context.Background())
 	testDir := t.TempDir()
-	if err := Main([]string{"", "format", "--bucket", testDir, gatewayMeta, gatewayVolume}); err != nil {
+	formatArgs := []string{"", "format"}
+	formatArgs = append(formatArgs, integrationStorageFlags(testDir)...)
+	formatArgs = append(formatArgs, metadata, gatewayVolume)
+	if err := Main(formatArgs); err != nil {
 		t.Fatalf("format failed: %s", err)
 	}
 
@@ -46,7 +77,7 @@ func startGateway(t *testing.T) {
 	ResetHttp()
 
 	go func() {
-		if err := Main([]string{"", "gateway", gatewayMeta, gatewayAddr, "--multi-buckets", "--keep-etag", "--object-tag", "--no-usage-report"}); err != nil {
+		if err := Main([]string{"", "gateway", metadata, gatewayAddr, "--multi-buckets", "--keep-etag", "--object-tag", "--no-usage-report"}); err != nil {
 			t.Errorf("gateway failed: %s", err)
 		}
 	}()
@@ -54,11 +85,15 @@ func startGateway(t *testing.T) {
 }
 
 func startWebdav(t *testing.T) {
-	opt, _ := redis.ParseURL(webdavMeta)
+	metadata := integrationMetadataURL(15, webdavMeta)
+	opt, _ := redis.ParseURL(metadata)
 	rdb := redis.NewClient(opt)
 	_ = rdb.FlushDB(context.Background())
 	testDir := t.TempDir()
-	if err := Main([]string{"", "format", "--bucket", testDir, webdavMeta, webdavVolume}); err != nil {
+	formatArgs := []string{"", "format"}
+	formatArgs = append(formatArgs, integrationStorageFlags(testDir)...)
+	formatArgs = append(formatArgs, metadata, webdavVolume)
+	if err := Main(formatArgs); err != nil {
 		t.Fatalf("format failed: %s", err)
 	}
 
@@ -68,7 +103,7 @@ func startWebdav(t *testing.T) {
 	go func() {
 		os.Setenv("WEBDAV_USER", "root")
 		os.Setenv("WEBDAV_PASSWORD", "1234")
-		if err := Main([]string{"", "webdav", webdavMeta, webdavAddr, "--no-usage-report"}); err != nil {
+		if err := Main([]string{"", "webdav", metadata, webdavAddr, "--no-usage-report"}); err != nil {
 			t.Errorf("gateway failed: %s", err)
 		}
 	}()
@@ -81,7 +116,8 @@ func TestIntegration(t *testing.T) {
 	startGateway(t)
 	startWebdav(t)
 	_ = os.Chdir("../integration")
-	makeCmd := exec.Command("make")
+	makeArgs := strings.Fields(os.Getenv("OMNISTORE_JUICEFS_INTEGRATION_TARGETS"))
+	makeCmd := exec.Command("make", makeArgs...)
 	makeCmd.Env = append(os.Environ(), "MOUNT_POINT="+testMountPoint)
 	out, err := makeCmd.CombinedOutput()
 	if err != nil {

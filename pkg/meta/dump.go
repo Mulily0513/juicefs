@@ -469,7 +469,7 @@ func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey))
 		switch name {
 		case "Setting":
 			if err = dec.Decode(&dm.Setting); err == nil {
-				_, err = json.MarshalIndent(dm.Setting, "", "")
+				err = dm.Setting.checkBackupLayout()
 			}
 		case "Counters":
 			if err = dec.Decode(&dm.Counters); err == nil {

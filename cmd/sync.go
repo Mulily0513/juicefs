@@ -183,6 +183,10 @@ func selectionFlags() []cli.Flag {
 func syncActionFlags() []cli.Flag {
 	return addCategories("ACTION", []cli.Flag{
 		&cli.BoolFlag{
+			Name:  "pack-small-files",
+			Usage: "pack small files from Linux local storage into a new-layout Omni volume (requires --ignore-existing)",
+		},
+		&cli.BoolFlag{
 			Name:  "dirs",
 			Usage: "sync directories or holders",
 		},
@@ -410,7 +414,16 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 	name := strings.ToLower(u.Scheme)
 
 	var endpoint string
-	if name == "file" {
+	if name == "omnistore" {
+		// Keep OmniStore's pool and Monitor query parameters in the endpoint,
+		// but leave the URI path to the common WithPrefix handling below. If
+		// the path were passed to both layers, direct sync would address
+		// prefix/prefix/object instead of prefix/object.
+		withoutPath := *u
+		withoutPath.Path = ""
+		withoutPath.RawPath = ""
+		endpoint = withoutPath.String()
+	} else if name == "file" {
 		endpoint = u.Path
 	} else if name == "hdfs" {
 		endpoint = u.Host
@@ -436,7 +449,12 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 		endpoint += u.Path
 	}
 
-	store, err := object.CreateStorage(name, endpoint, accessKey, secretKey, token)
+	var store object.ObjectStorage
+	if conf.PackSmallFiles && name == "jfs" {
+		store, err = createPackedSyncStorage(endpoint, u.Path, conf)
+	} else {
+		store, err = object.CreateStorage(name, endpoint, accessKey, secretKey, token)
+	}
 	if name == "nfs" && err != nil {
 		p := u.Path
 		for err != nil && strings.Contains(err.Error(), "MNT3ERR_NOENT") {
@@ -553,6 +571,9 @@ func doSync(c *cli.Context) error {
 	} else {
 		config.SetClusterStorage(srcURL, dstURL)
 	}
+	if err := validatePackedSync(c, config, srcURL, dstURL); err != nil {
+		return err
+	}
 	removePassword(srcURL, dstURL)
 	if runtime.GOOS == "windows" {
 		if !strings.Contains(srcURL, "://") {
@@ -569,14 +590,12 @@ func doSync(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	defer object.Shutdown(src)
 	dst, err := createSyncStorage(dstURL, config)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		object.Shutdown(src)
-		object.Shutdown(dst)
-	}()
+	defer object.Shutdown(dst)
 	if config.StorageClass != "" {
 		initStorageTiers(dst, object.NewTiers(config.StorageClass))
 	}

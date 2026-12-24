@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/omnistore/storage"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -315,7 +316,28 @@ func getVfsConf(c *cli.Context, metaConf *meta.Config, format *meta.Format, chun
 	return cfg
 }
 
+func openVolumeData(c *cli.Context, format *meta.Format, m meta.Meta, conf *chunk.Config, registerer prometheus.Registerer) (chunk.ChunkStore, object.ObjectStorage, func(), error) {
+	return openVolumeDataWithReload(format, m, conf, registerer, updateFormat(c))
+}
+
+func openVolumeDataWithReload(format *meta.Format, m meta.Meta, conf *chunk.Config, registerer prometheus.Registerer, reload func(*meta.Format)) (chunk.ChunkStore, object.ObjectStorage, func(), error) {
+	if !format.IsOmniPhysical() {
+		blob, err := NewReloadableStorage(format, m, reload)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		logger.Infof("Data use %s", blob)
+		return chunk.NewCachedStore(blob, *conf, registerer), blob, func() { object.Shutdown(blob) }, nil
+	}
+	store, _, closeData, err := openOmniVolume(format, conf, registerer)
+	return store, nil, closeData, err
+}
+
 func registerMetaMsg(m meta.Meta, store chunk.ChunkStore, chunkConf *chunk.Config) {
+	if physical, ok := store.(chunk.PhysicalChunkStore); ok {
+		registerOmniMetaMsg(m, physical, chunkConf)
+		return
+	}
 	m.OnMsg(meta.DeleteSlice, func(args ...interface{}) error {
 		return store.Remove(args[0].(uint64), int(args[1].(uint32)))
 	})
@@ -420,7 +442,9 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 	if chunkConf.DownloadLimit == 0 {
 		chunkConf.DownloadLimit = format.DownloadLimit * 1e6 / 8
 	}
-	chunkConf.SelfCheck(format.UUID)
+	if !format.IsOmniPhysical() {
+		chunkConf.SelfCheck(format.UUID)
+	}
 	return chunkConf
 }
 
@@ -438,7 +462,7 @@ func initBackgroundTasks(c *cli.Context, vfsConf *vfs.Config, metaConf *meta.Con
 		metric.RegisterToConsul(c.String("consul"), metricsAddr, metadata)
 		vfsConf.Port.ConsulAddr = c.String("consul")
 	}
-	if !metaConf.ReadOnly && !metaConf.NoBGJob && vfsConf.BackupMeta > 0 {
+	if blob != nil && !metaConf.ReadOnly && !metaConf.NoBGJob && vfsConf.BackupMeta > 0 {
 		registerer.MustRegister(vfs.LastBackupTimeG)
 		registerer.MustRegister(vfs.LastBackupDurationG)
 		go vfs.Backup(m, blob, vfsConf.BackupMeta, vfsConf.BackupSkipTrash)
@@ -592,7 +616,6 @@ func mount(c *cli.Context) error {
 
 	var format = &meta.Format{}
 	var metaCli meta.Meta
-	var blob object.ObjectStorage
 	metaConf := getMetaConf(c, mp, c.Bool("read-only") || utils.StringContains(strings.Split(c.String("o"), ","), "ro"))
 	if runtime.GOOS == "windows" {
 		metaConf.CaseInsensi = !c.Bool("case-sensitive")
@@ -608,18 +631,12 @@ func mount(c *cli.Context) error {
 		}
 	}
 
+	if err = validatePhysicalMount(c, format); err != nil {
+		return err
+	}
 	chunkConf := getChunkConf(c, format)
 	vfsConf := getVfsConf(c, metaConf, format, chunkConf)
 	setFuseOption(c, format, vfsConf)
-	if stage == 0 || stage == 3 {
-		blob, err = NewReloadableStorage(format, metaCli, updateFormat(c))
-		if err != nil {
-			return fmt.Errorf("object storage: %s", err)
-		}
-		logger.Infof("Data use %s", blob)
-
-	}
-
 	if stage < 3 {
 		// supervisor serves no user request
 		if metaCli != nil {
@@ -627,18 +644,27 @@ func mount(c *cli.Context) error {
 				logger.Errorf("[pid=%d] meta shutdown: %s", os.Getpid(), err)
 			}
 		}
-		if blob != nil {
-			// test storage at startup to fail fast instead of throwing EIO in the middle of user's workload
-			if c.Bool("check-storage") {
-				start := time.Now()
-				if err = test(context.Background(), blob); err != nil {
-					logger.Errorf("Object storage test failed: %s", err)
-					return err
-				} else {
-					logger.Infof("Object storage test passed in %s", time.Since(start))
+		if stage == 0 {
+			if format.IsOmniPhysical() {
+				if c.Bool("check-storage") {
+					if err = storage.Probe(c.Context, format.Bucket); err != nil {
+						return fmt.Errorf("Omni storage check: %w", err)
+					}
+				}
+			} else {
+				updateFormat(c)(format)
+				blob, err := createStorage(*format)
+				if err != nil {
+					return fmt.Errorf("object storage: %w", err)
+				}
+				if c.Bool("check-storage") {
+					err = test(c.Context, blob)
+				}
+				object.Shutdown(blob)
+				if err != nil {
+					return fmt.Errorf("object storage check: %w", err)
 				}
 			}
-			object.Shutdown(blob)
 		}
 		var foreground bool
 		if runtime.GOOS == "windows" || !c.Bool("background") || os.Getenv("JFS_FOREGROUND") != "" {
@@ -672,7 +698,11 @@ func mount(c *cli.Context) error {
 	// Wrap the default registry, all prometheus.MustRegister() calls should be afterwards
 	registerer, registry := wrapRegister(c, mp, format.Name)
 
-	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+	store, blob, closeData, err := openVolumeData(c, format, metaCli, chunkConf, registerer)
+	if err != nil {
+		return fmt.Errorf("open data storage: %w", err)
+	}
+	defer closeData()
 	registerMetaMsg(metaCli, store, chunkConf)
 
 	err = metaCli.NewSession(true)
@@ -685,7 +715,7 @@ func mount(c *cli.Context) error {
 		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
 	})
 	v := vfs.NewVFS(vfsConf, metaCli, store, registerer, registry)
-	installHandler(metaCli, mp, v, blob)
+	installHandler(metaCli, mp, v, closeData)
 	v.UpdateFormat = updateFormat(c)
 	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
 	mountMain(v, c)
@@ -693,7 +723,6 @@ func mount(c *cli.Context) error {
 		logger.Errorf("flush all delayed data: %s", err)
 	}
 	err = metaCli.CloseSession()
-	object.Shutdown(blob)
 	logger.Infof("The juicefs mount process exit successfully, mountpoint: %q", metaConf.MountPoint)
 	return err
 }

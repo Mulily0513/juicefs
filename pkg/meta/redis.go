@@ -315,8 +315,11 @@ func (m *redisMeta) NewSession(record bool) error {
 	return nil
 }
 
-func (m *redisMeta) doDeleteSlice(id uint64, size uint32) error {
+func (m *redisMeta) doDeleteSlice(id uint64, size uint32, blocks []byte) error {
 	ctx := Background()
+	if blocks != nil {
+		return m.deletePhysicalSlice(id, size, blocks)
+	}
 	if !m.getFormat().ChangeLog {
 		return m.rdb.HDel(ctx, m.sliceRefs(), m.sliceKey(id, size)).Err()
 	}
@@ -344,6 +347,9 @@ func (m *redisMeta) doInit(format *Format, force bool) error {
 		if err != nil {
 			return fmt.Errorf("existing format is broken: %s", err)
 		}
+		if err = format.update(&old, force); err != nil {
+			return errors.Wrap(err, "update format")
+		}
 		if !old.DirStats && format.DirStats {
 			// remove dir stats as they are outdated
 			_, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -366,9 +372,6 @@ func (m *redisMeta) doInit(format *Format, force bool) error {
 			if err != nil {
 				return errors.Wrap(err, "remove user group quota")
 			}
-		}
-		if err = format.update(&old, force); err != nil {
-			return errors.Wrap(err, "update format")
 		}
 	}
 
@@ -3112,17 +3115,41 @@ func (m *redisMeta) doList(ctx Context, inode Ino) ([]*slice, syscall.Errno) {
 	return slices, 0
 }
 
-func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno {
+func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, blocks []byte, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno {
+	inodeKey := m.inodeKey(inode)
+	chunkKey := m.chunkKey(inode, indx)
+	keys := []string{inodeKey}
+	var blockKey string
+	if blocks != nil {
+		blockKey = m.physicalBlockKey(slice.Id)
+		keys = append(keys, blockKey, chunkKey)
+	}
 	return errno(m.txn(ctx, func(tx *redis.Tx) error {
 		*delta = dirStat{}
 		*attr = Attr{}
-		a, err := tx.Get(ctx, m.inodeKey(inode)).Bytes()
+		a, err := tx.Get(ctx, inodeKey).Bytes()
 		if err != nil {
 			return err
 		}
 		m.parseAttr(a, attr)
 		if attr.Typ != TypeFile {
 			return syscall.EPERM
+		}
+		if blocks != nil {
+			exists, err := tx.Exists(ctx, blockKey).Result()
+			if err != nil {
+				return err
+			}
+			if exists != 0 {
+				return syscall.EEXIST
+			}
+			kind, err := tx.Type(ctx, chunkKey).Result()
+			if err != nil {
+				return err
+			}
+			if kind != "none" && kind != "list" {
+				return syscall.EIO
+			}
 		}
 		newleng := uint64(indx)*ChunkSize + uint64(off) + uint64(slice.Len)
 		if newleng > attr.Length {
@@ -3141,10 +3168,13 @@ func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, sli
 
 		var rpush *redis.IntCmd
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-			rpush = pipe.RPush(ctx, m.chunkKey(inode, indx), marshalSlice(off, slice.Id, slice.Size, slice.Off, slice.Len))
+			if blocks != nil {
+				pipe.Set(ctx, blockKey, blocks, 0)
+			}
+			rpush = pipe.RPush(ctx, chunkKey, marshalSlice(off, slice.Id, slice.Size, slice.Off, slice.Len))
 			// most of chunk are used by single inode, so use that as the default (1 == not exists)
 			// pipe.Incr(ctx, r.sliceKey(slice.ID, slice.Size))
-			pipe.Set(ctx, m.inodeKey(inode), m.marshal(attr), 0)
+			pipe.Set(ctx, inodeKey, m.marshal(attr), 0)
 			if delta.space > 0 {
 				pipe.IncrBy(ctx, m.usedSpaceKey(), delta.space)
 			}
@@ -3155,7 +3185,7 @@ func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, sli
 			*numSlices = int(rpush.Val())
 		}
 		return err
-	}, m.inodeKey(inode)))
+	}, keys...))
 }
 
 func (m *redisMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, offOut uint64, size uint64, flags uint32, copied, outLength *uint64) syscall.Errno {
@@ -3767,14 +3797,35 @@ func (r *redisMeta) doCleanupDelayedSlices(ctx Context, edge int64) (int, error)
 	return count, err
 }
 
-func (m *redisMeta) doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*slice, skipped int, pos uint32, id uint64, size uint32, delayed []byte) syscall.Errno {
+func (m *redisMeta) doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*slice, skipped int, pos uint32, id uint64, size uint32, delayed, blocks []byte) syscall.Errno {
 	var rs []*redis.IntCmd // trash disabled: check reference of slices
 	if delayed == nil {
 		rs = make([]*redis.IntCmd, len(ss))
 	}
 	key := m.chunkKey(inode, indx)
+	keys := []string{key}
+	var blockKey, inodeKey string
+	if blocks != nil {
+		blockKey = m.physicalBlockKey(id)
+		inodeKey = m.inodeKey(inode)
+		keys = append(keys, blockKey, inodeKey)
+	}
 	ctx := Background()
 	st := errno(m.txn(ctx, func(tx *redis.Tx) error {
+		var inodeValue string
+		if blocks != nil {
+			exists, err := tx.Exists(ctx, blockKey).Result()
+			if err != nil {
+				return err
+			}
+			if exists != 0 {
+				return syscall.EEXIST
+			}
+			inodeValue, err = tx.Get(ctx, inodeKey).Result()
+			if err != nil {
+				return err
+			}
+		}
 		n := len(origin) / sliceBytes
 		vals2, err := tx.LRange(ctx, key, 0, int64(n-1)).Result()
 		if err != nil {
@@ -3790,6 +3841,10 @@ func (m *redisMeta) doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*
 		}
 
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			if blocks != nil {
+				pipe.Set(ctx, blockKey, blocks, 0)
+				pipe.Set(ctx, inodeKey, inodeValue, 0)
+			}
 			pipe.LTrim(ctx, key, int64(n), -1)
 			pipe.LPush(ctx, key, marshalSlice(pos, id, size, 0, size))
 			for i := skipped; i > 0; i-- {
@@ -3811,9 +3866,15 @@ func (m *redisMeta) doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*
 			return nil
 		})
 		return err
-	}, key))
+	}, keys...))
 	// there could be false-negative that the compaction is successful, double-check
-	if st != 0 && st != syscall.EINVAL {
+	if blocks != nil {
+		if st != 0 && st != syscall.EINVAL && st != syscall.EEXIST {
+			if stored, err := m.rdb.Get(ctx, blockKey).Result(); err == nil && stored == string(blocks) {
+				st = 0
+			}
+		}
+	} else if st != 0 && st != syscall.EINVAL {
 		if e := m.rdb.HGet(ctx, m.sliceRefs(), m.sliceKey(id, size)).Err(); e == nil {
 			st = 0 // successful
 		} else if e == redis.Nil {
@@ -3822,13 +3883,13 @@ func (m *redisMeta) doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*
 		}
 	}
 
-	if st == syscall.EINVAL {
+	if st == syscall.EINVAL && blocks == nil {
 		m.rdb.HIncrBy(ctx, m.sliceRefs(), m.sliceKey(id, size), -1)
 	} else if st == 0 {
 		m.cleanupZeroRef(m.sliceKey(id, size))
 		if delayed == nil {
 			for i, s := range ss {
-				if s.id > 0 && rs[i].Err() == nil && rs[i].Val() < 0 {
+				if s.id > 0 && rs[i] != nil && rs[i].Err() == nil && rs[i].Val() < 0 {
 					m.deleteSlice(s.id, s.size)
 				}
 			}
@@ -4943,6 +5004,9 @@ func (m *redisMeta) dumpDir(inode Ino, tree *DumpedEntry, bw *bufio.Writer, dept
 }
 
 func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, skipTrash bool) (err error) {
+	if err = m.getFormat().checkBackupLayout(); err != nil {
+		return err
+	}
 	defer func() {
 		if p := recover(); p != nil {
 			debug.PrintStack()

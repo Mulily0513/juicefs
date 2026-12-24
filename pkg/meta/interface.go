@@ -27,6 +27,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/omnistore/config"
+
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
@@ -34,7 +36,11 @@ import (
 
 const (
 	// MaxVersion is the max of supported versions.
-	MaxVersion = 1
+	MaxVersion          = OmniPendingVersion
+	DefaultMetaVersion  = 1
+	OmniBlockMapVersion = config.BlockMapVersion
+	OmniPackingVersion  = config.PackingVersion
+	OmniPendingVersion  = config.PendingVersion
 	// ChunkBits is the size of a chunk.
 	ChunkBits = 26
 	// ChunkSize is size of a chunk
@@ -57,6 +63,9 @@ const (
 	OpSummary = 1007
 	// CompactPath is a message to trigger compact
 	CompactPath = 1008
+
+	DeletePhysicalBlocks = 1009
+	CompactPhysicalChunk = 1010
 )
 
 const (
@@ -470,10 +479,14 @@ type Meta interface {
 	Close(ctx Context, inode Ino) syscall.Errno
 	// Read returns the list of slices on the given chunk.
 	Read(ctx Context, inode Ino, indx uint32, slices *[]Slice) syscall.Errno
+	ReadPhysicalBlocks(ctx Context, slices []Slice) (map[uint64][]uint64, syscall.Errno)
+	ReadSliceStorage(ctx Context, slices []Slice) (map[uint64]SliceStorage, syscall.Errno)
 	// NewSlice returns an id for new slice.
 	NewSlice(ctx Context, id *uint64) syscall.Errno
 	// Write put a slice of data on top of the given chunk.
 	Write(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time) syscall.Errno
+	WritePhysicalSlice(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, blocks []uint64, mtime time.Time) syscall.Errno
+	WritePendingSlice(ctx Context, inode Ino, slice Slice, data []byte, mtime time.Time) syscall.Errno
 	// InvalidateChunkCache invalidate chunk cache
 	InvalidateChunkCache(ctx Context, inode Ino, indx uint32) syscall.Errno
 	// CopyFileRange copies part of a file to another one.

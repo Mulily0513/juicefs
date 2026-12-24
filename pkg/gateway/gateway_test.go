@@ -19,6 +19,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -111,6 +112,13 @@ func newTestGateway(t *testing.T, conf Config) (*jfsObjects, *fs.FileSystem, str
 		Capacity:  1 << 30,
 		DirStats:  true,
 	}
+	storageName, storageEndpoint := "mem", ""
+	if os.Getenv("OMNISTORE_JUICEFS_GATEWAY_TEST") == "1" {
+		storageName = "omnistore"
+		storageEndpoint = os.Getenv("OMNISTORE_JUICEFS_ENDPOINT")
+		format.Storage = storageName
+		format.Compression = "none"
+	}
 	if err := m.Init(format, true); err != nil {
 		t.Fatalf("init meta: %s", err)
 	}
@@ -126,12 +134,24 @@ func newTestGateway(t *testing.T, conf Config) (*jfsObjects, *fs.FileSystem, str
 		EntryTimeout:    time.Millisecond * 100,
 		AttrTimeout:     time.Millisecond * 100,
 	}
-	objStore, _ := object.CreateStorage("mem", "", "", "", "")
+	rawObjStore, err := object.CreateStorage(storageName, storageEndpoint, "", "", "")
+	if err != nil {
+		t.Fatalf("create object storage: %s", err)
+	}
+	objStore := rawObjStore
+	if storageName == "omnistore" {
+		objStore = object.WithPrefix(rawObjStore, fmt.Sprintf("juicefs-live-gateway-%d/", time.Now().UnixNano()))
+	}
 	store := chunk.NewCachedStore(objStore, *vfsConf.Chunk, nil)
 	jfs, err := fs.NewFileSystem(&vfsConf, m, store, nil)
 	if err != nil {
+		object.Shutdown(rawObjStore)
 		t.Fatalf("initialize failed: %s", err)
 	}
+	t.Cleanup(func() {
+		_ = jfs.Close()
+		object.Shutdown(rawObjStore)
+	})
 	conf.Bucket = format.Name
 	if conf.Umask == 0 {
 		conf.Umask = 022

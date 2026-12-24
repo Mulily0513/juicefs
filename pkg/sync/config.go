@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cast"
@@ -48,6 +49,7 @@ type Config struct {
 	Include           []string
 	Existing          bool
 	IgnoreExisting    bool
+	PackSmallFiles    bool
 	Links             bool
 	Inplace           bool
 	Limit             int64
@@ -78,9 +80,11 @@ type Config struct {
 	CheckpointInterval   time.Duration
 	CheckpointForceReset bool
 
-	rules          []rule
-	concurrentList chan int              `json:"-"`
-	Registerer     prometheus.Registerer `json:"-"`
+	rules             []rule
+	concurrentList    chan int              `json:"-"`
+	Registerer        prometheus.Registerer `json:"-"`
+	PublishPacked     PackingPublisher      `json:"-"`
+	CheckpointStorage object.ObjectStorage  `json:"-"`
 
 	clusterSource      string
 	clusterDestination string
@@ -207,6 +211,7 @@ func NewConfigFromCli(c *cli.Context) *Config {
 		MatchFullPath:        c.Bool("match-full-path"),
 		Existing:             c.Bool("existing"),
 		IgnoreExisting:       c.Bool("ignore-existing"),
+		PackSmallFiles:       c.Bool("pack-small-files"),
 		Links:                c.Bool("links"),
 		Inplace:              c.Bool("inplace"),
 		Limit:                c.Int64("limit"),

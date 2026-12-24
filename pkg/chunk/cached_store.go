@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/compress"
@@ -54,13 +55,14 @@ type pendingItem struct {
 
 // slice for read and remove
 type rSlice struct {
-	id     uint64
-	length int
-	store  *cachedStore
+	id             uint64
+	length         int
+	store          *cachedStore
+	physicalBlocks []uint64
 }
 
 func sliceForRead(id uint64, length int, store *cachedStore) *rSlice {
-	return &rSlice{id, length, store}
+	return &rSlice{id: id, length: length, store: store}
 }
 
 func (s *rSlice) blockSize(indx int) int {
@@ -72,6 +74,9 @@ func (s *rSlice) blockSize(indx int) int {
 }
 
 func (s *rSlice) key(indx int) string {
+	if s.store.physical != nil {
+		return s.store.physical.cacheKey(s.physicalBlocks[indx], s.blockSize(indx))
+	}
 	if s.store.conf.HashPrefix {
 		return fmt.Sprintf("chunks/%02X/%v/%v_%v_%v", s.id%256, s.id/1000/1000, s.id, indx, s.blockSize(indx))
 	}
@@ -92,6 +97,9 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 	}
 
 	indx := s.index(off)
+	if s.store.physical != nil && (indx >= len(s.physicalBlocks) || s.physicalBlocks[indx] == 0) {
+		return 0, syscall.EIO
+	}
 	boff := off % s.store.conf.BlockSize
 	blockSize := s.blockSize(indx)
 	if boff+len(p) > blockSize {
@@ -111,6 +119,9 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 			}
 			got += n
 			off += n
+			if off == s.length && got < len(p) {
+				return got, io.EOF
+			}
 		}
 		return got, nil
 	}
@@ -138,6 +149,10 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 
 	s.store.cacheMiss.Add(1)
 	s.store.cacheMissBytes.Add(float64(len(p)))
+
+	if s.store.physical != nil {
+		return s.readPhysical(ctx, page, indx, boff, key)
+	}
 
 	if s.store.seekable &&
 		(!s.store.conf.CacheEnabled() || (boff > 0 && len(p) <= blockSize/4)) {
@@ -232,16 +247,21 @@ type wSlice struct {
 	pendings    int
 	writeback   bool
 	tierID      uint8
+	finished    bool
 }
 
 func sliceForWrite(id uint64, store *cachedStore, tierID uint8) *wSlice {
-	return &wSlice{
-		rSlice:    rSlice{id, 0, store},
+	slice := &wSlice{
+		rSlice:    rSlice{id: id, store: store},
 		pages:     make([][]*Page, chunkSize/store.conf.BlockSize),
 		errors:    make(chan error, chunkSize/store.conf.BlockSize),
 		writeback: store.conf.Writeback,
 		tierID:    tierID,
 	}
+	if store.physical != nil {
+		slice.physicalBlocks = make([]uint64, len(slice.pages))
+	}
+	return slice
 }
 
 func (s *wSlice) SetID(id uint64) {
@@ -249,7 +269,18 @@ func (s *wSlice) SetID(id uint64) {
 }
 
 func (s *wSlice) SetWriteback(enabled bool) {
-	s.writeback = enabled
+	s.writeback = enabled && s.store.physical == nil
+}
+
+func (s *wSlice) CopyBufferedData(dst []byte) bool {
+	if s.uploaded != 0 || len(dst) != s.length || len(dst) > s.store.conf.BlockSize {
+		return false
+	}
+	var copied int
+	for _, page := range s.pages[0] {
+		copied += copy(dst[copied:], page.Data)
+	}
+	return copied == len(dst)
 }
 
 func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
@@ -387,7 +418,10 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 
 func (s *wSlice) upload(indx int) {
 	blen := s.blockSize(indx)
-	key := s.key(indx)
+	var key string
+	if s.store.physical == nil {
+		key = s.key(indx)
+	}
 	pages := s.pages[indx]
 	s.pages[indx] = nil
 	s.pendings++
@@ -409,6 +443,10 @@ func (s *wSlice) upload(indx int) {
 			panic(fmt.Sprintf("block length does not match: %v != %v", off, blen))
 		}
 		ctx := context.WithValue(context.Background(), object.TierKey{}, s.tierID)
+		if s.store.physical != nil {
+			s.errors <- s.uploadPhysical(ctx, indx, block)
+			return
+		}
 		if s.writeback && blen < s.store.conf.WritebackThresholdSize {
 			stagingPath := "unknown"
 			stageFailed := false
@@ -491,6 +529,14 @@ func (s *wSlice) Finish(length int) error {
 	if err := s.FlushTo(n * s.store.conf.BlockSize); err != nil {
 		return err
 	}
+	if s.store.physical != nil {
+		s.drainPhysicalWrites()
+		if s.uploadError != nil {
+			return s.uploadError
+		}
+		s.finished = true
+		return nil
+	}
 	for i := 0; i < s.pendings; i++ {
 		if err := <-s.errors; err != nil {
 			s.uploadError = err
@@ -506,6 +552,11 @@ func (s *wSlice) Abort() {
 			freePage(b)
 		}
 		s.pages[i] = nil
+	}
+	if s.store.physical != nil {
+		s.drainPhysicalWrites()
+		s.finished = false
+		return
 	}
 	// delete uploaded blocks
 	s.length = s.uploaded
@@ -653,6 +704,7 @@ func (c *Config) CacheEnabled() bool {
 
 type cachedStore struct {
 	storage         object.ObjectStorage
+	physical        *omniPhysicalStore
 	bcache          CacheManager
 	fetcher         *prefetcher
 	conf            Config
@@ -812,6 +864,10 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 
 // NewCachedStore create a cached store.
 func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.Registerer) ChunkStore {
+	return newCachedStore(storage, nil, config, reg)
+}
+
+func newCachedStore(storage object.ObjectStorage, physical *omniPhysicalStore, config Config, reg prometheus.Registerer) *cachedStore {
 	compressor := compress.NewCompressor(config.Compress)
 	if compressor == nil {
 		logger.Fatalf("unknown compress algorithm: %s", config.Compress)
@@ -827,6 +883,7 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 	}
 	store := &cachedStore{
 		storage:         storage,
+		physical:        physical,
 		conf:            config,
 		currentUpload:   make(chan struct{}, config.MaxUpload),
 		currentDownload: make(chan struct{}, config.MaxDownload),
@@ -871,7 +928,7 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 		}
 	}()
 
-	if !config.CacheEnabled() {
+	if !config.CacheEnabled() || physical != nil {
 		config.Prefetch = 0 // disable prefetch if cache is disabled
 	}
 	store.fetcher = newPrefetcher(config.Prefetch, func(key string) {
@@ -1158,6 +1215,9 @@ func (store *cachedStore) NewWriter(id uint64, tierID uint8) Writer {
 }
 
 func (store *cachedStore) Remove(id uint64, length int) error {
+	if store.physical != nil {
+		return syscall.ENOTSUP
+	}
 	r := sliceForRead(id, length, store)
 	return r.Remove()
 }
@@ -1190,6 +1250,9 @@ func (s *rSlice) blockIndexes(parts []Range) []int {
 }
 
 func (store *cachedStore) FillCache(id uint64, size uint32, parts []Range) error {
+	if store.physical != nil {
+		return syscall.ENOTSUP
+	}
 	r := sliceForRead(id, int(size), store)
 	var err error
 	for _, i := range r.blockIndexes(parts) {
@@ -1213,6 +1276,9 @@ func (store *cachedStore) FillCache(id uint64, size uint32, parts []Range) error
 }
 
 func (store *cachedStore) EvictCache(id uint64, size uint32, parts []Range) error {
+	if store.physical != nil {
+		return syscall.ENOTSUP
+	}
 	r := sliceForRead(id, int(size), store)
 	for _, i := range r.blockIndexes(parts) {
 		store.bcache.remove(r.key(i), false)
@@ -1221,6 +1287,9 @@ func (store *cachedStore) EvictCache(id uint64, size uint32, parts []Range) erro
 }
 
 func (store *cachedStore) CheckCache(id uint64, size uint32, parts []Range, handler func(exists bool, loc string, size int)) error {
+	if store.physical != nil {
+		return syscall.ENOTSUP
+	}
 	r := sliceForRead(id, int(size), store)
 	var loc string
 	var existed bool

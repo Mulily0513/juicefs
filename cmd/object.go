@@ -37,6 +37,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/fs"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/omnistore/storage"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/version"
 	"github.com/juicedata/juicefs/pkg/vfs"
@@ -58,9 +59,12 @@ func toError(eno syscall.Errno) error {
 
 type juiceFS struct {
 	object.DefaultObjectStorage
-	name  string
-	umask uint16
-	jfs   *fs.FileSystem
+	name           string
+	umask          uint16
+	jfs            *fs.FileSystem
+	closeData      func()
+	packedWriter   *storage.PackedChunkWriter[meta.Context]
+	packingJournal meta.PackingJournal
 }
 
 func (j *juiceFS) String() string {
@@ -124,7 +128,7 @@ var bufPool = sync.Pool{
 
 func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ...object.AttrGetter) (err error) {
 	ctx := meta.WrapWithoutCancel(rCtx, pid, uid, []uint32{gid})
-	if vfs.IsSpecialName(key) {
+	if key != "" && vfs.IsSpecialName(key) {
 		return fmt.Errorf("skip special file %s for jfs: %w", key, utils.ErrSkipped)
 	}
 	p := j.path(key)
@@ -133,7 +137,8 @@ func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ..
 		return toError(eno)
 	}
 	var tmp string
-	if object.PutInplace {
+	inplace := object.PutInplace && j.packedWriter == nil
+	if inplace {
 		tmp = p
 	} else {
 		name := path.Base(p)
@@ -141,8 +146,11 @@ func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ..
 			name = name[:200]
 		}
 		tmp = object.TmpFilePath(p, name)
+	}
+	owned := false
+	if !inplace {
 		defer func() {
-			if err != nil {
+			if owned && err != nil {
 				if e := j.jfs.Delete(ctx, tmp); e != 0 && !errors.Is(e, syscall.ENOENT) {
 					logger.Warnf("Failed to delete %s: %s", tmp, e)
 				}
@@ -157,7 +165,7 @@ func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ..
 		f, eno = j.jfs.Create(ctx, tmp, 0666, j.umask)
 	}
 
-	if eno == syscall.EEXIST {
+	if eno == syscall.EEXIST && j.packedWriter == nil {
 		if eno = j.jfs.Delete(ctx, tmp); eno != 0 {
 			return toError(eno)
 		}
@@ -167,22 +175,35 @@ func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ..
 	if eno != 0 {
 		return toError(eno)
 	}
+	owned = true
 	buf := bufPool.Get().(*[]byte)
 	defer bufPool.Put(buf)
 	_, err = io.CopyBuffer(&jFile{f, 0}, in, *buf)
+	closeErr := f.Close(ctx)
 	if err != nil {
 		return
 	}
-	eno = f.Close(ctx)
-	if eno != 0 {
-		return toError(eno)
+	if closeErr != 0 {
+		return toError(closeErr)
 	}
-	if !object.PutInplace {
-		if eno = j.jfs.Rename(ctx, tmp, p, 0); eno != 0 {
-			return toError(eno)
+	if !inplace {
+		if err = j.publishTemporary(ctx, tmp, p); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (j *juiceFS) publishTemporary(ctx meta.Context, tmp, target string) error {
+	var flags uint32
+	if j.packedWriter != nil {
+		flags = meta.RenameNoReplace
+	}
+	if status := j.jfs.Rename(ctx, tmp, target, flags); status == syscall.EEXIST && flags != 0 {
+		return utils.ErrSkipped
+	} else {
+		return toError(status)
+	}
 }
 
 func (j *juiceFS) Delete(rCtx context.Context, key string, getters ...object.AttrGetter) error {
@@ -472,11 +493,11 @@ func (j *juiceFS) CompleteUpload(rCtx context.Context, key string, uploadID stri
 		total += copied
 	}
 
-	eno = j.jfs.Rename(ctx, tmp, j.path(key), 0)
-	if eno == 0 {
+	err = j.publishTemporary(ctx, tmp, j.path(key))
+	if err == nil || errors.Is(err, utils.ErrSkipped) {
 		_ = j.jfs.Rmr(ctx, j.path(j.partDir(key, uploadID)), true, meta.RmrDefaultThreads)
 	}
-	return toError(eno)
+	return err
 }
 
 func getDefaultChunkConf(format *meta.Format) *chunk.Config {
@@ -496,10 +517,14 @@ func getDefaultChunkConf(format *meta.Format) *chunk.Config {
 }
 
 func (j *juiceFS) Shutdown() {
-	_ = j.jfs.Meta().CloseSession()
+	_ = j.jfs.Close()
+	if j.closeData != nil {
+		j.closeData()
+	}
+	_ = j.jfs.Meta().Shutdown()
 }
 
-func newJFS(endpoint, accessKey, secretKey, token string) (object.ObjectStorage, error) {
+func newJFSWithPacking(endpoint string, bulkPacking bool) (object.ObjectStorage, error) {
 	pid, uid, gid = uint32(os.Getpid()), uint32(utils.GetCurrentUID()), uint32(utils.GetCurrentGID())
 	if runtime.GOOS == "windows" && utils.IsWinAdminOrElevatedPrivilege() {
 		uid = 0
@@ -513,18 +538,28 @@ func newJFS(endpoint, accessKey, secretKey, token string) (object.ObjectStorage,
 	metaConf.MaxDeletes = 10
 	metaConf.NoBGJob = true
 	metaCli := meta.NewClient(metaUrl, metaConf)
+	ready := false
+	defer func() {
+		if !ready {
+			_ = metaCli.Shutdown()
+		}
+	}()
 	format, err := metaCli.Load(true)
 	if err != nil {
 		return nil, fmt.Errorf("load setting: %s", err)
 	}
-	blob, err := NewReloadableStorage(format, metaCli, nil)
-	if err != nil {
-		return nil, fmt.Errorf("object storage: %s", err)
-	}
 	chunkConf := getDefaultChunkConf(format)
-	store := chunk.NewCachedStore(blob, *chunkConf, nil)
+	store, closeData, packedWriter, packingJournal, err := openJFSData(format, metaCli, chunkConf, bulkPacking)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !ready {
+			closeData()
+		}
+	}()
 	registerMetaMsg(metaCli, store, chunkConf)
-	err = metaCli.NewSession(false)
+	err = metaCli.NewSession(bulkPacking)
 	if err != nil {
 		return nil, fmt.Errorf("new session: %s", err)
 	}
@@ -548,9 +583,15 @@ func newJFS(endpoint, accessKey, secretKey, token string) (object.ObjectStorage,
 
 	jfs, err := fs.NewFileSystem(vfsConf, metaCli, store, nil)
 	if err != nil {
+		_ = metaCli.CloseSession()
 		return nil, fmt.Errorf("Initialize: %s", err)
 	}
-	return &juiceFS{object.DefaultObjectStorage{}, format.Name, uint16(utils.GetUmask()), jfs}, nil
+	ready = true
+	return &juiceFS{name: format.Name, umask: uint16(utils.GetUmask()), jfs: jfs, closeData: closeData, packedWriter: packedWriter, packingJournal: packingJournal}, nil
+}
+
+func newJFS(endpoint, accessKey, secretKey, token string) (object.ObjectStorage, error) {
+	return newJFSWithPacking(endpoint, false)
 }
 
 func init() {

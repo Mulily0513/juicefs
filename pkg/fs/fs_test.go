@@ -17,6 +17,7 @@
 package fs
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -401,14 +402,32 @@ func createTestFS(t testing.TB) *FileSystem {
 		AttrTimeout:     time.Millisecond * 100,
 		AccessLog:       filepath.Join(t.TempDir(), "juicefs.access.log"),
 	}
-	objStore, _ := object.CreateStorage("mem", "", "", "", "")
+	storageName, storageEndpoint := "mem", ""
+	if os.Getenv("OMNISTORE_JUICEFS_FS_TEST") == "1" {
+		storageName = "omnistore"
+		storageEndpoint = os.Getenv("OMNISTORE_JUICEFS_ENDPOINT")
+		format.Storage = storageName
+		format.Compression = "none"
+	}
+	rawObjStore, err := object.CreateStorage(storageName, storageEndpoint, "", "", "")
+	if err != nil {
+		t.Fatalf("create object storage: %s", err)
+	}
+	objStore := rawObjStore
+	if storageName == "omnistore" {
+		objStore = object.WithPrefix(rawObjStore, fmt.Sprintf("juicefs-live-fs-all-%d/", time.Now().UnixNano()))
+	}
 	store := chunk.NewCachedStore(objStore, *conf.Chunk, nil)
 	jfs, err := NewFileSystem(&conf, m, store, nil)
 	if err != nil {
+		object.Shutdown(rawObjStore)
 		t.Fatalf("initialize  failed: %s", err)
 	}
 	jfs.checkAccessFile = time.Millisecond
 	jfs.rotateAccessLog = 500
-	t.Cleanup(func() { _ = jfs.Close() })
+	t.Cleanup(func() {
+		_ = jfs.Close()
+		object.Shutdown(rawObjStore)
+	})
 	return jfs
 }

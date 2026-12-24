@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -60,6 +61,13 @@ func createTestVFS(applyMetaConfOption func(metaConfig *meta.Config), metaUri st
 		Compression: "lz4",
 		DirStats:    true,
 	}
+	storageName, storageEndpoint := "mem", ""
+	if os.Getenv("OMNISTORE_JUICEFS_VFS_TEST") == "1" {
+		storageName = "omnistore"
+		storageEndpoint = os.Getenv("OMNISTORE_JUICEFS_ENDPOINT")
+		format.Storage = storageName
+		format.Compression = "none"
+	}
 	err := m.Init(format, true)
 	if err != nil {
 		log.Fatalf("setting: %s", err)
@@ -79,7 +87,14 @@ func createTestVFS(applyMetaConfOption func(metaConfig *meta.Config), metaUri st
 		},
 		FuseOpts: &FuseOptions{},
 	}
-	blob, _ := object.CreateStorage("mem", "", "", "", "")
+	rawBlob, err := object.CreateStorage(storageName, storageEndpoint, "", "", "")
+	if err != nil {
+		log.Fatalf("create object storage: %s", err)
+	}
+	blob := rawBlob
+	if storageName == "omnistore" {
+		blob = object.WithPrefix(rawBlob, fmt.Sprintf("juicefs-live-vfs-%d/", time.Now().UnixNano()))
+	}
 	registry := prometheus.NewRegistry() // replace default so only JuiceFS metrics are exposed
 	registerer := prometheus.WrapRegistererWithPrefix("juicefs_",
 		prometheus.WrapRegistererWith(prometheus.Labels{"mp": mp, "vol_name": format.Name}, registry))
