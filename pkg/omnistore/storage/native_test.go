@@ -6,29 +6,37 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	sdk "omnistorage/sdk/go"
 )
 
 type borrowSDK struct {
 	sdk.NativeClient
-	releases atomic.Int32
-	shared   int
-	fallback bool
+	releases  atomic.Int32
+	shared    int
+	fallback  bool
+	transport string
+	exhausted bool
 }
 
 type borrowLease struct {
 	sdk.ChunkReadLease
-	data    []byte
-	release func()
-	native  bool
+	data      []byte
+	release   func()
+	native    bool
+	transport string
+	exhausted bool
 }
 
 func (lease borrowLease) Close() {}
 
 func (lease borrowLease) NativeBacked() bool { return lease.native }
 
-func (lease borrowLease) NativeSlotUnavailable() bool { return false }
+func (lease borrowLease) NativeSlotUnavailable() bool { return lease.exhausted }
+
+func (lease borrowLease) ReplyTransport() string { return lease.transport }
 
 func (lease borrowLease) TakeBytes() ([]byte, func(), error) {
 	return lease.data, lease.release, nil
@@ -37,7 +45,37 @@ func (lease borrowLease) TakeBytes() ([]byte, func(), error) {
 func (client *borrowSDK) SharedReadLeaseSlots() int { return client.shared }
 
 func (client *borrowSDK) ReadPageLease(_ context.Context, _ sdk.NativeChunkRef, _, size uint32) (sdk.PageReadLease, error) {
-	return borrowLease{data: make([]byte, size, size+1), native: !client.fallback, release: func() { client.releases.Add(1) }}, nil
+	return borrowLease{data: make([]byte, size, size+1), native: !client.fallback, transport: client.transport, exhausted: client.exhausted, release: func() { client.releases.Add(1) }}, nil
+}
+
+func TestBorrowReadFallbackReplyMetrics(t *testing.T) {
+	for _, test := range []struct {
+		transport string
+		exhausted bool
+		reason    FallbackReason
+	}{
+		{"", false, NonNativeReply},
+		{"tcp", false, TCPReply},
+		{"rdma", false, RDMANonSplitReply},
+		{"rdma", true, NativePoolExhausted},
+	} {
+		store, err := New(&borrowSDK{shared: 2, fallback: true, transport: test.transport, exhausted: test.exhausted}, 1)
+		require.NoError(t, err)
+		require.NoError(t, store.RegisterMetrics(prometheus.NewRegistry()))
+		const size = 1 << 20
+		data, release, err := store.BorrowRead(context.Background(), 1, 0, size)
+		require.NoError(t, err)
+		require.Len(t, data, size)
+		require.Nil(t, release)
+		for _, reason := range []FallbackReason{NonNativeReply, TCPReply, RDMANonSplitReply, NativePoolExhausted} {
+			var expected float64
+			if reason == test.reason {
+				expected = 1
+			}
+			require.Equal(t, expected, testutil.ToFloat64(store.fallbacks[reason].count))
+			require.Equal(t, expected*size, testutil.ToFloat64(store.fallbacks[reason].bytes))
+		}
+	}
 }
 
 func TestBorrowReadReleaseDoesNotClearNewBorrower(t *testing.T) {

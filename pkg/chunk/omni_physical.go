@@ -58,7 +58,7 @@ func (store *physicalChunkStore) NewPhysicalReader(length int, blocks []uint64) 
 }
 
 func (store *physicalChunkStore) ObservePhysicalRead(kind PhysicalReadKind, size int) {
-	reasons := [...]storage.FallbackReason{PhysicalReadLogicalBoundary: storage.LogicalBoundary, PhysicalReadPending: storage.PendingRead, PhysicalReadCompaction: storage.CompactionRead}
+	reasons := [...]storage.FallbackReason{PhysicalReadLogicalBoundary: storage.LogicalBoundary, PhysicalReadPending: storage.PendingRead, PhysicalReadCompaction: storage.CompactionRead, PhysicalReadSliceSubrange: storage.SliceSubrange}
 	if int(kind) < len(reasons) {
 		store.physical.data.ObserveFallback(reasons[kind], size)
 	}

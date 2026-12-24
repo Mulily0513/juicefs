@@ -36,6 +36,7 @@ type PhysicalReadKind uint8
 const (
 	PhysicalReadLogicalBoundary PhysicalReadKind = iota
 	PhysicalReadPending
+	PhysicalReadSliceSubrange
 	PhysicalReadCompaction
 )
 

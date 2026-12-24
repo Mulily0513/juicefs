@@ -860,6 +860,9 @@ func readSlice(ctx context.Context, store chunk.ChunkStore, s *meta.Slice, page 
 	if physical, ok := store.(chunk.PhysicalChunkStore); ok {
 		var err error
 		reader, off, err = omniSliceReader(physical, s, buf, off, backing)
+		if err == nil {
+			observeOmniSliceCopy(physical, *s, backing, len(buf))
+		}
 		if err != nil || reader == nil {
 			return err
 		}

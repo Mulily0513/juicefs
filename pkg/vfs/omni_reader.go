@@ -24,6 +24,18 @@ import (
 	"github.com/juicedata/juicefs/pkg/meta"
 )
 
+func observeOmniSliceCopy(physical chunk.PhysicalChunkStore, slice meta.Slice, backing meta.SliceStorage, size int) {
+	if backing.Pending != nil || backing.SharedSize != 0 || slice.Off != 0 || slice.Len < slice.Size {
+		if observer, ok := physical.(chunk.PhysicalReadObserver); ok {
+			kind := chunk.PhysicalReadSliceSubrange
+			if backing.Pending != nil {
+				kind = chunk.PhysicalReadPending
+			}
+			observer.ObservePhysicalRead(kind, size)
+		}
+	}
+}
+
 func omniSliceReader(physical chunk.PhysicalChunkStore, s *meta.Slice, buf []byte, off int, backing meta.SliceStorage) (chunk.Reader, int, error) {
 	if backing.Pending != nil {
 		start := off + int(s.Off)
@@ -81,10 +93,8 @@ func (r *dataReader) readPhysicalPage(ctx context.Context, slices []meta.Slice, 
 			continue
 		}
 		backing := maps[slice.Id]
-		if observer, ok := physical.(chunk.PhysicalReadObserver); ok {
-			if backing.Pending != nil {
-				observer.ObservePhysicalRead(chunk.PhysicalReadPending, size)
-			} else if uint64(offset)+uint64(size) > end {
+		if uint64(offset)+uint64(size) > end {
+			if observer, ok := physical.(chunk.PhysicalReadObserver); ok {
 				observer.ObservePhysicalRead(chunk.PhysicalReadLogicalBoundary, size)
 			}
 		}
@@ -102,6 +112,9 @@ func (r *dataReader) readPhysicalPage(ctx context.Context, slices []meta.Slice, 
 						return nil, 0
 					}
 					if page != nil {
+						if !page.HasExternalOwner() {
+							observeOmniSliceCopy(physical, slice, backing, size)
+						}
 						return page, size
 					}
 				}

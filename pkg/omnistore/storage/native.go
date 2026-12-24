@@ -74,6 +74,9 @@ const (
 	CompactionRead
 	SmallWrite
 	WriteBuilderUnavailable
+	TCPReply
+	RDMANonSplitReply
+	SliceSubrange
 	fallbackReasons
 )
 
@@ -103,7 +106,7 @@ func (store *Store) RegisterMetrics(reg prometheus.Registerer) error {
 			return err
 		}
 	}
-	for index, reason := range [fallbackReasons]string{"borrow_budget", "lease_unsupported", "lease_unavailable", "non_native_reply", "native_pool_exhausted", "small_range", "physical_boundary", "logical_boundary", "cache_hit", "cache_fill", "pending", "compaction", "small_write", "write_builder_unavailable"} {
+	for index, reason := range [fallbackReasons]string{"borrow_budget", "lease_unsupported", "lease_unavailable", "non_native_reply", "native_pool_exhausted", "small_range", "physical_boundary", "logical_boundary", "cache_hit", "cache_fill", "pending", "compaction", "small_write", "write_builder_unavailable", "tcp_reply", "rdma_non_split_reply", "slice_subrange"} {
 		store.fallbacks[index].count = counts.WithLabelValues(reason)
 		store.fallbacks[index].bytes = bytes.WithLabelValues(reason)
 	}
@@ -266,6 +269,13 @@ func (store *Store) BorrowRead(ctx context.Context, id uint64, off, size uint32)
 		reason := NonNativeReply
 		if lease.NativeSlotUnavailable() {
 			reason = NativePoolExhausted
+		} else {
+			switch sdk.PageReadReplyTransport(lease) {
+			case "tcp":
+				reason = TCPReply
+			case "rdma":
+				reason = RDMANonSplitReply
+			}
 		}
 		store.ObserveFallback(reason, len(data))
 		return data[:len(data):len(data)], nil, nil

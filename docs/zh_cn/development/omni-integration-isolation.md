@@ -245,10 +245,13 @@ SDK 仍完成读写。8 槽给写入保留推进资源的代价是普通构建�
 `lease_eligible` 是进入借用准入的字节，不是线上的 Split 字节；后者需看
 OSD 传输计数。Fallback 以固定原因记录次数和逻辑字节：预算、共享槽耗尽、
 SDK 不支持/不可用、非 Native 回包、小范围、逻辑/物理边界、缓存命中/填充、
-Pending、Compaction，以及小写和写构建器不可用。计数可能重叠，不应相加。
-非 Native 回包不再细分 Auto 选择 TCP、Legacy 和非 Split；Shared Slice
-可按单一物理区间使用租约，未独立计量。内核、TiKV 响应及适配器复制不因
-SDK Lease 或 Split 指标增加而消失。
+Pending、Compaction，以及小写和写构建器不可用。成功回包按实际传输区分
+`tcp_reply`（包括 Auto 选择 TCP）和 `rdma_non_split_reply`（包括旧 RDMA 对端），
+共享槽耗尽优先记为 `native_pool_exhausted`，未提供传输归因的后端保持
+`non_native_reply`。`slice_subrange` 记录回退到普通 Page 的物理子区间，
+涵盖 Shared Slice 的直接范围和别名，也包括普通切片的部分范围，不额外访问元数据。
+子区间可以借用，不计入回退的成功 Native 包装；计数可能重叠，不应相加。
+内核、TiKV 响应及适配器复制不因 SDK Lease 或 Split 指标增加而消失。
 
 实验记录位于 WSL 两仓同级 `.cache/lease-tools/`：`shared-slots-final.log`
 （Native/SDK 和 race）、`shared-slots-jfs-full.log`（Redis 相关包），
@@ -266,5 +269,14 @@ SDK Lease 或 Split 指标增加而消失。
 均为 64 MiB `packing_lease`、0 `packing_buffer_fallback`、峰值 2 槽；
 `native_prepare_copy` 为 72,794 / 54,874 字节，是 SDK 全进程计数，不能都
 归因到打包。CPU 旧版 5.02 / 4.77 s、新版 5.09 / 4.79 s。该结果证明
-Packing 保留 Native 构建路径，不证明稳定提速。未单独测量 Pending 的性能、
-实际 Journal 操作与普通写构建器长时间争用同一客户端，或物理 RNIC / NVMe。
+Packing 保留 Native 构建路径，不证明稳定提速。`juicefs-rdma.ouecXa`
+在同一 SDK 客户端的两个共享槽被普通构建器占住时，用剩余写槽完成真实 TiKV
+Journal 登记、三副本写入、接管和逐字节读回。未做长时间争用、独立 Pending
+性能基准或物理 RNIC / NVMe 测试。
+
+指标复验：`juicefs-rdma.RSgePM` 的 Auto→TCP、`juicefs-rdma.bsBKMO`
+的 Legacy RDMA 均通过 FUSE/S3，分别采到 9,306,112 字节的对应回包指标；
+`juicefs-rdma.VfMTQO` 复跑 Soft-RoCE FUSE/S3 和 TiKV Bulk/Pending，冷挂载
+逐字节核对两个共享范围，`slice_subrange` 记录 8,192 字节。
+`vfs-native-retirement.log` 的三次 race 测试覆盖部分消费、读到末尾、
+READY 预读页空闲回收及活引用仍能读、最后一个子页释放后才归还租约。

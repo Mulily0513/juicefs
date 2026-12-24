@@ -18,9 +18,11 @@ package vfs
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"syscall"
 	"testing"
+	"time"
 
 	omnistore "omnistorage/sdk/go"
 
@@ -32,6 +34,86 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
+
+type vfsPageLease struct {
+	omnistore.PageReadLease
+	data    []byte
+	release func()
+}
+
+func (lease vfsPageLease) Close()                             {}
+func (lease vfsPageLease) NativeBacked() bool                 { return true }
+func (lease vfsPageLease) TakeBytes() ([]byte, func(), error) { return lease.data, lease.release, nil }
+
+type vfsPageClient struct {
+	omnistore.NativeClient
+	lease vfsPageLease
+}
+
+func (client vfsPageClient) SharedReadLeaseSlots() int { return 2 }
+func (client vfsPageClient) ReadPageLease(context.Context, omnistore.NativeChunkRef, uint32, uint32) (omnistore.PageReadLease, error) {
+	return client.lease, nil
+}
+
+func TestOmniReadyPageRetirement(t *testing.T) {
+	const size = 1 << 20
+	for _, mode := range []string{"consumed", "idle with live reader"} {
+		t.Run(mode, func(t *testing.T) {
+			releases := 0
+			payload := bytes.Repeat([]byte{0x5d}, size)
+			native, err := storage.New(vfsPageClient{lease: vfsPageLease{data: payload, release: func() { releases++ }}}, 7)
+			require.NoError(t, err)
+			store, err := chunk.NewOmniChunkStore(native, uuid.NewString(), chunk.Config{BlockSize: size, MaxUpload: 1, MaxDownload: 1, BufferSize: 64 << 20, GetTimeout: time.Second}, prometheus.NewRegistry())
+			require.NoError(t, err)
+			borrower := store.NewPhysicalReader(size, []uint64{1}).(chunk.PageBorrower)
+			page, err := borrower.BorrowPage(context.Background(), 0, size)
+			require.NoError(t, err)
+			require.True(t, page.HasExternalOwner())
+			subpage := page.Slice(5, 7)
+			t.Cleanup(func() {
+				if subpage != nil {
+					subpage.Release()
+				}
+			})
+			file := &fileReader{length: size * 4, r: &dataReader{blockSize: size, bufferSize: 64 << 20, readAheadTotal: 64 << 20, maxRequests: 1}}
+			ready := &sliceReader{file: file, block: &frange{len: size}, state: READY, page: page, pageBytes: size, lastAccess: time.Now(), prev: &file.slices}
+			file.slices, file.last = ready, &ready.next
+			readBufferUsed.Add(size)
+			t.Cleanup(func() {
+				if file.slices == ready {
+					ready.delete()
+				}
+			})
+			if mode == "consumed" {
+				result := make([]byte, size)
+				count, errno := file.Read(meta.Background(), 0, result[:size/2])
+				require.Zero(t, errno)
+				require.Equal(t, size/2, count)
+				require.Same(t, ready, file.slices)
+				count, errno = file.Read(meta.Background(), size/2, result[size/2:])
+				require.Zero(t, errno)
+				require.Equal(t, size/2, count)
+				require.Equal(t, payload, result)
+			} else {
+				file.sessions[0] = session{total: size, readahead: size}
+				ready.lastAccess = time.Now().Add(-2 * time.Second)
+				ready.refs = 1
+				file.releaseIdleBuffer()
+				require.Same(t, ready, file.slices)
+				require.Equal(t, sstate(INVALID), ready.state)
+				require.Zero(t, releases)
+				ready.refs = 0
+				file.releaseIdleBuffer()
+			}
+			require.Nil(t, file.slices)
+			require.Zero(t, releases)
+			require.Equal(t, payload[5:12], subpage.Data)
+			subpage.Release()
+			subpage = nil
+			require.Equal(t, 1, releases)
+		})
+	}
+}
 
 func TestOmniStoreVFSIOAgainstCluster(t *testing.T) {
 	endpoint := os.Getenv("OMNISTORE_JUICEFS_ENDPOINT")
