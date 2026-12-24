@@ -115,3 +115,90 @@ VFS ──Slice 解析与读写生命周期── Chunk / Meta
 - Omni 路径：同一 JuiceFS 二进制验证三副本 Immutable、TCP + SPDK `io_uring`、TiKV 8.5.0。覆盖原生 FUSE/S3、Bulk Sync 与重试、Pending FUSE/S3、Fsync 后读回和迁移、Shared Slice、Overwrite/Append/Truncate、Clone/CopyFileRange、Compaction、重复 GC、最后引用回收和上传后 SIGKILL 恢复。
 - 用现有布局校验、物理映射测试、备份拒绝测试及真实 TiKV 上的 Journal/Pending 测试核对配置和事务边界。未执行逐一打开历史真实卷的兼容矩阵。未执行全量多数据库套件、GitHub Actions、物理 NVMe/RDMA 或真实掉电测试。
 - 保留相邻 SDK 的构建/原生库依赖。向官方 JuiceFS 同步时，优先审查 Meta 事务入口、VFS 执行生命周期和 Sync 任务适配；这些是有实际语义的最小耦合，不引入第二套协议或执行框架消除它们。
+## Native Payload 生命周期
+
+普通 FUSE Write 和 S3 PUT 将入口数据填进当前物理块的可写租约。租约
+来自 `pkg/omnistore/storage`，`wSlice` 保持其所有权直至 Flush/Finish 或
+Abort。租约可用时不构造用于上传的中间 Page；多个小写、覆盖和尾块沿用
+同一个块，提交时封存实际长度。TCP 或资源不足沿用普通 Page；Pending
+写入 TiKV 仍需产生独立的元数据存储值。
+
+单物理块、无空洞的大块读取可以由 VFS Page 接管只读租约。Page 的最后一个
+引用（包括 Slice 子页）释放后归还该槽位。每个 Storage 同时只保留一个借用
+Page；需要填充长期块缓存时复制到普通 Page，不将 Native 租约留在块缓存。
+缓存命中、拼接多个逻辑区间及小读仍可走原有的 `ReadAt`；FUSE 和 HTTP 调用者
+提供的目标缓冲仍需复制，不能把这两条入口宣称为绝对零拷贝。
+
+Bulk 和 Pending Packing 共用注入式缓冲分配器：规划保持 FFD，构建阶段
+通过 `io.ReadFull` 把每个源填到最终打包缓冲的偏移，发布阶段使用同一个
+Native 租约向已登记的 Write Intent 写入，不构建完整的中间 Go PackedChunk。
+TCP 或获得不到租约时复用单个有界 Go 打包缓冲。Journal、Pin、CAS 和
+发布顺序不变。`OMNISTORE_SDK_NATIVE_PAYLOAD_SLOTS` 可调整 Native 客户端
+注册区，服务端 Runtime DMA Pool 独立且不受该容量影响。
+
+### 数据流和剩余拷贝
+
+| 路径 | 缓冲所有权与拷贝边界 |
+| --- | --- |
+| FUSE 写 / Gateway PUT | 入口缓冲 → 当前 `wSlice` 的 Native 写租约；Upload 封存并移交，三副本共享地址，等待各自完成。入口数据仍要填入一次。 |
+| FUSE 读 / Gateway GET | OSD SPDK 读取的 DMA 区 → 客户端 Native 只读租约 → VFS Page；FUSE/HTTP 调用者仍持有自己的缓冲。 |
+| Bulk Packing | `io.ReadFull` 直接填最终目标偏移；Packing 侧持有租约直到用已注册的 Intent 交给 SDK。 |
+| Pending Packing | TiKV 返回的源数据填入同一目标缓冲；仍需复制 TiKV 响应，消除的是整个 PackedChunk 的二次准备。 |
+| Compaction | 保留原有跨 Slice 拼接、临时 Page 与提交契约；其输出可以进入普通写租约，但源读取和拼装仍可能复制。 |
+| 缓存与预读 | Singleflight、预读和长驻缓存仍使用普通 Page；短租约填充长期缓存需复制一次，命中不占 Native 槽位。 |
+| TCP / 旧协议 / 小块与资源不足 | 原接口继续可用；不保证用户态零拷贝。普通 TCP Socket 的内核数据路径不在本轮优化范围。 |
+
+Bulk 复用 `sync --metrics`，Pending 可指定 `pack-pending --metrics`；
+关注 `packing_lease` 与 `packing_buffer_fallback`，并与 SDK 的
+`native_prepare_copy`、OSD `pg_copy` 对照。逻辑拷贝计数不覆盖内核或硬件 DMA。
+
+### 本轮联调与对照
+
+本轮使用相邻两仓的新代码，在个人 WSL 的三副本 Immutable 集群验证
+Soft-RoCE / TCP + SPDK io_uring：真实 FUSE 与 S3（含重启、全量及区间读），
+SDK Intent 写入和延迟对端时取消，TiKV 8.5.0 Bulk/Pending、Journal/Pin、
+CAS 和逐字节读回。单位测试覆盖 Page 引用和租约释放、Packing 缓冲身份；
+日志及 Prometheus 原始样本在 WSL 的 `.cache/lease-tools/`。
+
+最后复验中，SDK 的 `go test ./...` 和 `go test -tags omnistore_rdma ./...`
+均通过；JuiceFS 在隔离 Redis 中运行
+`go test -tags omnistore_rdma ./pkg/omnistore/... ./pkg/vfs ./pkg/chunk ./pkg/sync`，
+覆盖物理块发布、Compaction、缓存及 GC 单测。普通非 Omni 后端以 SQLite +
+本地文件后端写入、下载并比对 5 MiB 随机文件和短文本。三副本部分失败和重试
+由共享的 WriteOnce 单测覆盖；另有实际暂停 RDMA 对端的租约取消试验，
+但未逐个故障点重跑全部后台恢复矩阵，也未运行物理 RNIC / NVMe。
+
+联调入口为 `.cache/lease-tools/run-fuse-gateway.sh`（在两仓同级目录）；
+默认 Soft-RoCE，设置 `OMNI_LEASE_TRANSPORT=tcp` 运行 TCP；
+完整 OSD 重构建后的运行记录为 `juicefs-rdma.F7OlVx`（RDMA）和
+`juicefs-rdma.HRA6Tg`（TCP）。旧 RDMA 对端兼容试验在 `juicefs-rdma.bJIvCf`。
+
+64 MiB FUSE 文件、同一集群、相同 fsync 策略的 ABBA 实验：
+
+| 指标 | 基线两轮 | 租约两轮 |
+| --- | --- | --- |
+| Go → Native 拷贝 | 56 / 32 MiB | 8 / 0 MiB |
+| Native → 调用方 `ReadAt` 拷贝 | 63.88 / 63.88 MiB | 51.88 / 51.88 MiB |
+| VFS 借用 Native 读取 | 0 / 0 MiB | 12 / 12 MiB |
+| 写吞吐 | 336.0 / 80.0 MiB/s | 154.7 / 69.6 MiB/s |
+| 读吞吐 | 705.9 / 639.8 MiB/s | 678.4 / 670.4 MiB/s |
+| 写进程 CPU | 0.160 / 0.240 s | 0.170 / 0.250 s |
+| 读进程 CPU | 0.090 / 0.100 s | 0.090 / 0.090 s |
+| 写 Go 累计分配 | 78.2 / 174.9 MB | 78.5 / 154.1 MB |
+| 读 Go 累计分配 | 45.7 / 45.1 MB | 37.0 / 40.7 MB |
+| Native 注册区 / 峰值使用 | 32 MiB / 未采集 | 32 MiB / 写 28 MiB、读 20–24 MiB |
+
+计数属于各自路径，不能把未计入 `native_prepare_copy` 的字节全部视为零拷贝；
+压力下仍可能进入兼容路径。本机数据足以展示复制路径改变，吞吐波动大，
+不证明吞吐或 CPU 有稳定收益，也不代表物理 RNIC / NVMe 的结果。
+
+Bulk Packing 对照使用同一集群与 TiKV、2048 个 32 KiB 文件、2 线程和相同
+Checkpoint 选项。ABBA 四轮写入后全部下载并逐字节比对：基线 3.67 / 3.16
+MiB/s，租约版 3.66 / 3.70 MiB/s。租约版两轮均观察到 64 MiB
+`packing_lease`、0 `packing_buffer_fallback`、0 `native_prepare_copy`；
+各 OSD 的 PG 仍直接借用收到的 DMA 缓冲。基线按代码路径需要为打包数据
+额外做一次 Go → Native 拷贝，旧 CLI 未注册该计数，不能把估算当成实测。
+进程 CPU 基线 4.83 / 6.48 s、租约版 5.14 / 5.22 s；最近一次 Prometheus
+采样的累计 Go 分配为 317 / 346 MB 与 405 / 400 MB（未隔离指标注册自身
+开销，不能归因于复制路径）。注册区 32 MiB，第一轮租约版峰值 2 槽
+（8 MiB）。此样本验证拷贝减少，不证明总体性能提升。

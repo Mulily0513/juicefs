@@ -36,6 +36,10 @@ func openOmniVolume(format *meta.Format, conf *chunk.Config, registerer promethe
 		_ = client.Close()
 		return nil, nil, nil, err
 	}
+	if err := native.RegisterMetrics(registerer); err != nil {
+		_ = client.Close()
+		return nil, nil, nil, err
+	}
 	store, err := chunk.NewOmniChunkStore(native, format.UUID, *conf, registerer)
 	if err != nil {
 		_ = client.Close()

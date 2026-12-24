@@ -49,7 +49,7 @@ func startBulkPacking(src object.ObjectStorage, config *Config) (*bulkPacking, e
 	if !ok || config.PublishPacked == nil {
 		return nil, errors.New("packing requires a Linux local source and a native Omni v3 TiKV destination")
 	}
-	packer, err := bulk.New(source.OpenPackingSource, config.PublishPacked)
+	packer, err := bulk.New(source.OpenPackingSource, config.PublishPacked, config.AllocatePacked)
 	if err == nil {
 		source.EnablePackingSource()
 	}

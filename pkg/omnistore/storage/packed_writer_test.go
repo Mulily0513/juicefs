@@ -144,3 +144,61 @@ func TestPackedChunkWriter(t *testing.T) {
 		})
 	}
 }
+
+type packedWriteLease struct {
+	data   []byte
+	closed int
+}
+
+func (lease *packedWriteLease) Capacity() uint32 { return uint32(len(lease.data)) }
+func (lease *packedWriteLease) Close()           { lease.closed++ }
+func (lease *packedWriteLease) WithWritableBytes(fill func([]byte) error) error {
+	return fill(lease.data)
+}
+
+type packedLeaseSDK struct {
+	omnistore.NativeWriteLeaseClient
+	lease *packedWriteLease
+	put   func()
+}
+
+func (client packedLeaseSDK) AcquireWriteBuffer(_ context.Context, size uint32) (omnistore.ChunkWriteLease, error) {
+	client.lease.data = make([]byte, size)
+	return client.lease, nil
+}
+
+func (client packedLeaseSDK) PutChunkLeaseWithIntent(ctx context.Context, poolID uint64, lease omnistore.ChunkWriteLease, length uint32, register func(context.Context, omnistore.NativeWriteAttempt) error) (omnistore.NativeChunkRef, error) {
+	if lease != client.lease || length != uint32(len(client.lease.data)) || string(client.lease.data) != "data" {
+		return omnistore.NativeChunkRef{}, omnistore.ErrInvalidArgument
+	}
+	attempt := omnistore.NativeWriteAttempt{Ref: omnistore.NativeChunkRef{PoolID: poolID, ChunkID: 501}, PGID: 2, Epoch: 1, OSDIDs: [3]int32{1, 2, 3}}
+	if err := register(ctx, attempt); err != nil {
+		return omnistore.NativeChunkRef{}, err
+	}
+	client.put()
+	return attempt.Ref, nil
+}
+
+func TestPackedWriterUsesSameLeaseAndJournal(t *testing.T) {
+	ctx := context.Background()
+	var events []string
+	lease := &packedWriteLease{}
+	client := packedLeaseSDK{lease: lease, put: func() { events = append(events, "leased put") }}
+	store, err := New(client, 7)
+	require.NoError(t, err)
+	journal := &packedWriterJournal{events: &events}
+	writer, err := NewPackedChunkWriter(store, journal, int(packing.ChunkCapacity), func(ctx context.Context, _ context.Context) context.Context { return ctx })
+	require.NoError(t, err)
+	buffer, err := writer.Allocate(ctx, 4)
+	require.NoError(t, err)
+	require.NoError(t, buffer.WithWritableBytes(func(data []byte) error { copy(data, "data"); return nil }))
+	packed := &packing.PackedChunk{Buffer: buffer, Files: []packing.PackedEntry{{FileID: 8, Length: 4}}}
+	ref, layout, err := writer.Write(ctx, packed)
+	require.NoError(t, err)
+	require.Equal(t, PackedSlice{Id: 17, Size: 4}, ref)
+	require.Equal(t, []packing.PackedEntry{{FileID: 8, Length: 4}}, layout)
+	require.EqualValues(t, 501, journal.adopted.ChunkID)
+	require.NoError(t, writer.Close(ctx, ref.Id))
+	require.Equal(t, []string{"begin", "register", "leased put", "adopt", "close"}, events)
+	require.Equal(t, 1, lease.closed)
+}

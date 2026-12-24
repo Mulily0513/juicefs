@@ -24,6 +24,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/omnistore/packing"
 	"github.com/juicedata/juicefs/pkg/omnistore/pending"
 	"github.com/juicedata/juicefs/pkg/omnistore/storage"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/urfave/cli/v2"
 )
 
@@ -33,6 +34,9 @@ func cmdPackPending() *cli.Command {
 		Usage:     "drain eligible files from Omni Pending storage into shared chunks",
 		ArgsUsage: "META-URL",
 		Action:    packPending,
+		Flags: []cli.Flag{
+			&cli.StringFlag{Name: "metrics", Value: "127.0.0.1:0", Usage: "address to export metrics"},
+		},
 	}
 }
 
@@ -51,7 +55,13 @@ func packPending(command *cli.Context) error {
 		return fmt.Errorf("pack-pending requires a TiKV + Omni volume with Pending enabled")
 	}
 	conf := getDefaultChunkConf(format)
-	store, native, closeData, err := openOmniVolume(format, conf, nil)
+	var registry *prometheus.Registry
+	var registerer prometheus.Registerer
+	if command.IsSet("metrics") {
+		registry = prometheus.NewRegistry()
+		registerer = prometheus.WrapRegistererWithPrefix("juicefs_", registry)
+	}
+	store, native, closeData, err := openOmniVolume(format, conf, registerer)
 	if err != nil {
 		return err
 	}
@@ -65,6 +75,9 @@ func packPending(command *cli.Context) error {
 		return err
 	}
 	defer client.CloseSession()
+	if registry != nil {
+		exposeMetrics(command, registerer, registry)
+	}
 	base := meta.Background()
 	wrap := func(ctx context.Context) meta.Context { return rebindPackingContext(ctx, base) }
 	return pending.Run(command.Context, journal, writer, wrap, func(ctx meta.Context, file meta.PendingFile, ref storage.PackedSlice, entry packing.PackedEntry) error {

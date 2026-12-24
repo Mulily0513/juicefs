@@ -31,6 +31,59 @@ func engineFile(id uint64, size uint32, data string) File {
 	}}
 }
 
+type testPayloadBuffer struct {
+	data   []byte
+	closed int
+}
+
+func (buffer *testPayloadBuffer) Capacity() uint32 { return uint32(len(buffer.data)) }
+func (buffer *testPayloadBuffer) Close()           { buffer.closed++ }
+func (buffer *testPayloadBuffer) WithWritableBytes(fill func([]byte) error) error {
+	return fill(buffer.data)
+}
+
+func TestEngineFillsAndReleasesAllocatedPayload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	buffer := &testPayloadBuffer{data: make([]byte, 8)}
+	engine, err := NewEngine(ctx, EngineConfig{ChunkSize: 8, MaxWindowFiles: 4, Allocate: func(_ context.Context, size uint32) (PayloadBuffer, error) {
+		if size != buffer.Capacity() {
+			return nil, io.ErrShortBuffer
+		}
+		return buffer, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []File{engineFile(90, 3, "xyz"), engineFile(14, 5, "abcde")} {
+		if err := engine.Submit(ctx, file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flushed := make(chan error, 1)
+	go func() { flushed <- engine.Flush(ctx) }()
+	select {
+	case result := <-engine.Results():
+		if result.Err != nil || result.Chunk == nil {
+			t.Fatalf("unexpected result: %+v", result)
+		}
+		packed := result.Chunk
+		if packed.Buffer != buffer || packed.Data != nil || string(buffer.data) != "abcdexyz" {
+			t.Errorf("packed data was not produced in the allocated buffer: %q", buffer.data)
+		}
+		packed.Release()
+		packed.Release()
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := <-flushed; err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Close(); err != nil || buffer.closed != 1 {
+		t.Fatalf("close=%v buffer released %d times", err, buffer.closed)
+	}
+}
+
 func TestEngineFlushAndLayout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

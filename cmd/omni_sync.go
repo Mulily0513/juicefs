@@ -30,9 +30,10 @@ import (
 )
 
 func createPackedSyncStorage(endpoint, path string, conf *sync.Config) (object.ObjectStorage, error) {
-	store, err := newJFSWithPacking(endpoint, true)
+	store, err := newJFSWithPacking(endpoint, true, conf.Registerer)
 	if err == nil {
 		target := store.(*juiceFS)
+		conf.AllocatePacked = target.packedWriter.Allocate
 		prefix := strings.TrimPrefix(path, "/")
 		conf.PublishPacked = func(ctx context.Context, packed *packing.PackedChunk, files []object.Object) []error {
 			return target.publishPacked(ctx, prefix, packed, files)

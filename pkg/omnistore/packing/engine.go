@@ -28,7 +28,16 @@ type EngineConfig struct {
 	MaxWindowFiles int
 	MaxWindowBytes uint64
 	MaxMemoryBytes uint64
+	Allocate       PayloadAllocator
 }
+
+type PayloadBuffer interface {
+	Capacity() uint32
+	WithWritableBytes(func([]byte) error) error
+	Close()
+}
+
+type PayloadAllocator func(context.Context, uint32) (PayloadBuffer, error)
 
 type File struct {
 	ID   uint64
@@ -38,11 +47,23 @@ type File struct {
 
 type PackedChunk struct {
 	Data    []byte
+	Buffer  PayloadBuffer
 	Files   []PackedEntry
 	release func()
 }
 
+func (chunk *PackedChunk) Size() uint32 {
+	if chunk.Buffer != nil {
+		return chunk.Buffer.Capacity()
+	}
+	return uint32(len(chunk.Data))
+}
+
 func (chunk *PackedChunk) Release() {
+	if chunk.Buffer != nil {
+		chunk.Buffer.Close()
+		chunk.Buffer = nil
+	}
 	if chunk.release != nil {
 		release := chunk.release
 		chunk.Data, chunk.Files, chunk.release = nil, nil, nil
@@ -191,19 +212,19 @@ func (engine *Engine) Close() error {
 func (engine *Engine) run() {
 	defer close(engine.done)
 	defer close(engine.results)
-	payload := make([]byte, engine.config.ChunkSize)
+	var payload []byte
 	layout := make([]PackedEntry, engine.config.MaxWindowFiles)
 	available := make(chan struct{}, 1)
 	available <- struct{}{}
 	for window := range engine.windows {
-		engine.build(window.files, payload, layout, available)
+		engine.build(window.files, &payload, layout, available)
 		close(window.done)
 		<-engine.slots
 	}
 	<-available
 }
 
-func (engine *Engine) build(files []File, payload []byte, layout []PackedEntry, available chan struct{}) {
+func (engine *Engine) build(files []File, payload *[]byte, layout []PackedEntry, available chan struct{}) {
 	fail := func(entries []PackedEntry, err error) {
 		for _, entry := range entries {
 			engine.results <- Result{FileID: files[entry.FileID].ID, Err: err}
@@ -228,23 +249,43 @@ func (engine *Engine) build(files []File, payload []byte, layout []PackedEntry, 
 			continue
 		case <-available:
 		}
-		for index, entry := range entries {
-			file := files[entry.FileID]
-			if err = readPackingFile(engine.ctx, file, payload[entry.Offset:entry.Offset+entry.Length]); err != nil {
-				err = fmt.Errorf("read packing file %d: %w", file.ID, err)
-				break
+		fill := func(data []byte) error {
+			if len(data) < int(chunk.UsedBytes) {
+				return io.ErrShortBuffer
 			}
-			layout[index] = PackedEntry{FileID: file.ID, Offset: entry.Offset, Length: entry.Length}
+			for index, entry := range entries {
+				file := files[entry.FileID]
+				if err := readPackingFile(engine.ctx, file, data[entry.Offset:entry.Offset+entry.Length]); err != nil {
+					return fmt.Errorf("read packing file %d: %w", file.ID, err)
+				}
+				layout[index] = PackedEntry{FileID: file.ID, Offset: entry.Offset, Length: entry.Length}
+			}
+			return nil
+		}
+		packed := &PackedChunk{Files: layout[:len(entries):len(entries)], release: func() { available <- struct{}{} }}
+		var err error
+		if engine.config.Allocate != nil {
+			packed.Buffer, err = engine.config.Allocate(engine.ctx, chunk.UsedBytes)
+		}
+		if err == nil && packed.Buffer != nil {
+			if packed.Buffer.Capacity() != chunk.UsedBytes {
+				err = io.ErrShortBuffer
+			} else {
+				err = packed.Buffer.WithWritableBytes(fill)
+			}
+		} else if err == nil {
+			if *payload == nil {
+				*payload = make([]byte, engine.config.ChunkSize)
+			}
+			packed.Data = (*payload)[:chunk.UsedBytes:chunk.UsedBytes]
+			err = fill(packed.Data)
 		}
 		if err != nil {
-			available <- struct{}{}
+			packed.Release()
 			fail(entries, err)
 			continue
 		}
-		engine.results <- Result{Chunk: &PackedChunk{
-			Data: payload[:chunk.UsedBytes:chunk.UsedBytes], Files: layout[:len(entries):len(entries)],
-			release: func() { available <- struct{}{} },
-		}}
+		engine.results <- Result{Chunk: packed}
 	}
 }
 

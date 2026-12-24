@@ -36,6 +36,7 @@ type PackedSlice struct {
 
 type PackedChunkWriter[C context.Context] struct {
 	client  omnistore.NativeIntentClient
+	store   *Store
 	journal journal.Upload[C]
 	poolID  uint64
 	rebind  func(context.Context, C) C
@@ -49,7 +50,11 @@ func NewPackedChunkWriter[C context.Context](store *Store, upload journal.Upload
 	if !ok {
 		return nil, syscall.ENOTSUP
 	}
-	return &PackedChunkWriter[C]{client: client, journal: upload, poolID: store.poolID, rebind: rebind}, nil
+	return &PackedChunkWriter[C]{client: client, store: store, journal: upload, poolID: store.poolID, rebind: rebind}, nil
+}
+
+func (writer *PackedChunkWriter[C]) Allocate(ctx context.Context, size uint32) (packing.PayloadBuffer, error) {
+	return acquireWriteLease(ctx, writer.client, size)
 }
 
 func (writer *PackedChunkWriter[C]) Write(ctx C, packed *packing.PackedChunk) (result PackedSlice, layout []packing.PackedEntry, err error) {
@@ -57,10 +62,10 @@ func (writer *PackedChunkWriter[C]) Write(ctx C, packed *packing.PackedChunk) (r
 		return result, nil, syscall.EINVAL
 	}
 	defer packed.Release()
-	if len(packed.Data) == 0 || len(packed.Data) > int(packing.ChunkCapacity) || len(packed.Files) == 0 {
+	size := packed.Size()
+	if size == 0 || size > packing.ChunkCapacity || len(packed.Files) == 0 {
 		return result, nil, syscall.EINVAL
 	}
-	size := uint32(len(packed.Data))
 	sliceID, err := writer.journal.BeginPackingUpload(ctx, size)
 	if err != nil {
 		return result, nil, fmt.Errorf("begin packed upload: %w", err)
@@ -71,7 +76,7 @@ func (writer *PackedChunkWriter[C]) Write(ctx C, packed *packing.PackedChunk) (r
 		}
 	}()
 	var registered journal.PackingAttempt
-	ref, err := writer.client.PutChunkWithIntent(ctx, writer.poolID, packed.Data, func(attemptCtx context.Context, attempt omnistore.NativeWriteAttempt) error {
+	register := func(attemptCtx context.Context, attempt omnistore.NativeWriteAttempt) error {
 		if attempt.Ref.PoolID != writer.poolID || attempt.Ref.ChunkID == 0 {
 			return syscall.EINVAL
 		}
@@ -81,7 +86,17 @@ func (writer *PackedChunkWriter[C]) Write(ctx C, packed *packing.PackedChunk) (r
 		}
 		registered = entry
 		return nil
-	})
+	}
+	var ref omnistore.NativeChunkRef
+	if packed.Buffer != nil {
+		client, ok := writer.client.(omnistore.NativeWriteLeaseClient)
+		if !ok {
+			return result, nil, syscall.ENOTSUP
+		}
+		ref, err = client.PutChunkLeaseWithIntent(ctx, writer.poolID, packed.Buffer, size, register)
+	} else {
+		ref, err = writer.client.PutChunkWithIntent(ctx, writer.poolID, packed.Data, register)
+	}
 	if err != nil {
 		return result, nil, fmt.Errorf("write packed slice %d: %w", sliceID, err)
 	}
@@ -90,6 +105,13 @@ func (writer *PackedChunkWriter[C]) Write(ctx C, packed *packing.PackedChunk) (r
 	}
 	if err := writer.journal.AdoptPackingAttempt(ctx, sliceID, registered); err != nil {
 		return result, nil, fmt.Errorf("adopt packed slice %d: %w", sliceID, err)
+	}
+	if writer.store != nil {
+		stage := PackingBufferFallback
+		if packed.Buffer != nil {
+			stage = PackingLease
+		}
+		writer.store.ObservePayload(stage, int(size))
 	}
 	return PackedSlice{Id: sliceID, Size: size}, slices.Clone(packed.Files), nil
 }

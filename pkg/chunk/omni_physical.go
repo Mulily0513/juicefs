@@ -129,19 +129,65 @@ func (store *physicalChunkStore) RemovePhysicalBlocks(ctx context.Context, block
 	return nil
 }
 
+type physicalWriteBuffers map[int]*storage.WriteBuffer
+
+func (s *wSlice) observePhysicalIngress(size int) {
+	s.store.physical.data.ObservePayload(storage.IngressCopy, size)
+}
+
+func (s *wSlice) observePhysicalPageCopy(size int) {
+	s.store.physical.data.ObservePayload(storage.PageCopy, size)
+}
+
+func (s *wSlice) writePhysicalBlock(index, offset int, source []byte) (int, error) {
+	if s.pages[index] != nil {
+		return 0, nil
+	}
+	buffer := s.physicalWrites[index]
+	if buffer == nil {
+		var err error
+		buffer, err = s.store.physical.data.AcquireWriteBuffer(context.Background(), uint32(s.store.conf.BlockSize))
+		if err != nil || buffer == nil {
+			return 0, err
+		}
+		if s.physicalWrites == nil {
+			s.physicalWrites = make(physicalWriteBuffers)
+		}
+		s.physicalWrites[index] = buffer
+	}
+	var written int
+	err := buffer.WithWritableBytes(func(data []byte) error {
+		written = copy(data[offset:], source)
+		return nil
+	})
+	return written, err
+}
+
 func (s *wSlice) uploadPhysical(ctx context.Context, index int, block *Page) error {
 	defer block.Release()
+	return s.putPhysical(ctx, index, len(block.Data), func(request context.Context) (uint64, error) {
+		return s.store.physical.data.Put(request, block.Data)
+	})
+}
+
+func (s *wSlice) uploadPhysicalBuffer(ctx context.Context, index, size int, buffer *storage.WriteBuffer) error {
+	return s.putPhysical(ctx, index, size, func(request context.Context) (uint64, error) {
+		return s.store.physical.data.PutWriteBuffer(request, buffer, uint32(size))
+	})
+}
+
+func (s *wSlice) putPhysical(ctx context.Context, index, size int, put func(context.Context) (uint64, error)) error {
 	store := s.store
 	store.currentUpload <- struct{}{}
 	defer func() { <-store.currentUpload }()
 	if store.upLimit != nil {
-		store.upLimit.Wait(int64(len(block.Data)))
+		store.upLimit.Wait(int64(size))
 	}
 	request, cancel := context.WithTimeout(ctx, store.conf.PutTimeout)
 	defer cancel()
 	started := time.Now()
-	id, err := store.physical.data.Put(request, block.Data)
-	store.observePhysical("PUT", len(block.Data), started, err)
+	id, err := put(request)
+	store.observePhysical("PUT", size, started, err)
 	if err != nil {
 		return err
 	}
@@ -189,7 +235,7 @@ func (s *rSlice) readPhysical(ctx context.Context, page *Page, index, off int, k
 		return 0, err
 	}
 	if block != page {
-		copy(page.Data, block.Data)
+		s.store.physical.data.ObservePayload(storage.PageCopy, copy(page.Data, block.Data))
 	}
 	return len(page.Data), nil
 }
@@ -210,6 +256,50 @@ func (store *cachedStore) getPhysical(ctx context.Context, id uint64, off uint32
 	n, err := store.physical.data.ReadAt(request, id, off, dst)
 	store.observePhysical("GET", n, started, err)
 	return n, err
+}
+
+func (s *rSlice) BorrowPage(ctx context.Context, off, size int) (*Page, error) {
+	store := s.store
+	if store.physical == nil || off < 0 || off > s.length || size <= 0 || size > s.length-off {
+		return nil, nil
+	}
+	index := s.index(off)
+	blockOff := off % store.conf.BlockSize
+	if size > s.blockSize(index)-blockOff || index >= len(s.physicalBlocks) || s.physicalBlocks[index] == 0 {
+		return nil, nil
+	}
+	if store.conf.CacheEnabled() {
+		if _, exists := store.bcache.exist(s.key(index)); exists {
+			return nil, nil
+		}
+	}
+	request, cancel := context.WithTimeout(ctx, store.conf.GetTimeout)
+	defer cancel()
+	select {
+	case store.currentDownload <- struct{}{}:
+		defer func() { <-store.currentDownload }()
+	case <-request.Done():
+		return nil, request.Err()
+	}
+	if store.downLimit != nil {
+		store.downLimit.Wait(int64(size))
+	}
+	started := time.Now()
+	data, release, err := store.physical.data.BorrowRead(request, s.physicalBlocks[index], uint32(blockOff), uint32(size))
+	if err != nil || release != nil {
+		store.observePhysical("GET", len(data), started, err)
+	}
+	if release == nil {
+		return nil, err
+	}
+	if blockOff == 0 && size == s.blockSize(index) && store.conf.CacheEnabled() && store.shouldCache(size) {
+		cached := NewOffPage(size)
+		store.physical.data.ObservePayload(storage.CacheAdmissionCopy, copy(cached.Data, data))
+		store.bcache.cache(s.key(index), cached, false, !store.conf.OSCache)
+		cached.Release()
+	}
+	store.physical.data.ObservePayload(storage.BorrowedPage, len(data))
+	return newOwnedPage(data, release), nil
 }
 
 func (store *cachedStore) observePhysical(operation string, bytes int, started time.Time, err error) {

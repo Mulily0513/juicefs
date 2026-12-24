@@ -36,11 +36,16 @@ type Page struct {
 	dep     *Page
 	Data    []byte
 	stack   []byte
+	release func()
 }
 
 // NewPage create a new page.
 func NewPage(data []byte) *Page {
 	return &Page{refs: 1, Data: data}
+}
+
+func newOwnedPage(data []byte, release func()) *Page {
+	return &Page{refs: 1, Data: data, release: release}
 }
 
 func NewOffPage(size int) *Page {
@@ -93,6 +98,10 @@ func (p *Page) Release() {
 			p.dep = nil
 		}
 		p.Data = nil
+		if p.release != nil {
+			p.release()
+			p.release = nil
+		}
 	}
 }
 

@@ -50,6 +50,23 @@ func TestPage(t *testing.T) {
 	}
 }
 
+func TestOwnedPageReleasesAfterLastSlice(t *testing.T) {
+	data := []byte("native bytes")
+	releases := 0
+	page := newOwnedPage(data, func() { releases++ })
+	part := page.Slice(3, 5)
+	last := part.Slice(1, 2)
+	page.Release()
+	part.Release()
+	if releases != 0 || &last.Data[0] != &data[4] {
+		t.Fatalf("slice did not retain the original payload: %d releases", releases)
+	}
+	last.Release()
+	if releases != 1 {
+		t.Fatalf("payload released %d times", releases)
+	}
+}
+
 func TestPageReader(t *testing.T) {
 	data := []byte("hello")
 	p := NewPage(data)

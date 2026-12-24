@@ -34,7 +34,7 @@ type Source[C context.Context, Inode ~uint64] interface {
 }
 
 func Run[C context.Context, Inode ~uint64](ctx context.Context, source Source[C, Inode], writer *storage.PackedChunkWriter[C], wrap func(context.Context) C, publish func(C, journal.PendingFile[Inode], storage.PackedSlice, packing.PackedEntry) error, report func(uint64, uint64, uint64)) error {
-	engine, err := packing.NewEngine(ctx, packing.EngineConfig{})
+	engine, err := packing.NewEngine(ctx, packing.EngineConfig{Allocate: writer.Allocate})
 	if err != nil {
 		return err
 	}

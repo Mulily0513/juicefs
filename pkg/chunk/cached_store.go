@@ -240,14 +240,15 @@ func freePage(p *Page) {
 // slice for write only
 type wSlice struct {
 	rSlice
-	pages       [][]*Page
-	uploaded    int
-	errors      chan error
-	uploadError error
-	pendings    int
-	writeback   bool
-	tierID      uint8
-	finished    bool
+	physicalWrites physicalWriteBuffers
+	pages          [][]*Page
+	uploaded       int
+	errors         chan error
+	uploadError    error
+	pendings       int
+	writeback      bool
+	tierID         uint8
+	finished       bool
 }
 
 func sliceForWrite(id uint64, store *cachedStore, tierID uint8) *wSlice {
@@ -276,6 +277,12 @@ func (s *wSlice) CopyBufferedData(dst []byte) bool {
 	if s.uploaded != 0 || len(dst) != s.length || len(dst) > s.store.conf.BlockSize {
 		return false
 	}
+	if buffer := s.physicalWrites[0]; buffer != nil {
+		return buffer.WithWritableBytes(func(data []byte) error {
+			copy(dst, data[:len(dst)])
+			return nil
+		}) == nil
+	}
 	var copied int
 	for _, page := range s.pages[0] {
 		copied += copy(dst[copied:], page.Data)
@@ -294,12 +301,28 @@ func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
 	// Fill previous blocks with zeros
 	if s.length < int(off) {
 		zeros := make([]byte, int(off)-s.length)
-		_, _ = s.WriteAt(zeros, int64(s.length))
+		if _, err := s.WriteAt(zeros, int64(s.length)); err != nil {
+			return 0, err
+		}
 	}
 
 	for n < len(p) {
 		indx := s.index(int(off) + n)
 		boff := (int(off) + n) % s.store.conf.BlockSize
+		if s.store.physical != nil {
+			written, err := s.writePhysicalBlock(indx, boff, p[n:])
+			if err != nil {
+				if n != 0 {
+					s.length = max(s.length, int(off)+n)
+				}
+				return n, err
+			}
+			if written != 0 {
+				s.observePhysicalIngress(written)
+				n += written
+				continue
+			}
+		}
 		var bs = pageSize
 		if indx > 0 || bs > s.store.conf.BlockSize {
 			bs = s.store.conf.BlockSize
@@ -320,7 +343,11 @@ func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
 		} else if len(page.Data) < bo+left {
 			page.Data = page.Data[:bo+left]
 		}
-		n += copy(page.Data[bo:], p[n:])
+		written := copy(page.Data[bo:], p[n:])
+		if s.store.physical != nil {
+			s.observePhysicalIngress(written)
+		}
+		n += written
 	}
 	if int(off)+n > s.length {
 		s.length = int(off) + n
@@ -425,6 +452,15 @@ func (s *wSlice) upload(indx int) {
 	pages := s.pages[indx]
 	s.pages[indx] = nil
 	s.pendings++
+	if buffer := s.physicalWrites[indx]; buffer != nil {
+		delete(s.physicalWrites, indx)
+		go func() {
+			err := s.uploadPhysicalBuffer(context.Background(), indx, blen, buffer)
+			buffer.Close()
+			s.errors <- err
+		}()
+		return
+	}
 
 	go func() {
 		var block *Page
@@ -437,6 +473,9 @@ func (s *wSlice) upload(indx int) {
 			for _, b := range pages {
 				off += copy(block.Data[off:], b.Data)
 				freePage(b)
+			}
+			if s.store.physical != nil {
+				s.observePhysicalPageCopy(off)
 			}
 		}
 		if off != blen {
@@ -510,7 +549,7 @@ func (s *wSlice) FlushTo(offset int) error {
 		start := i * s.store.conf.BlockSize
 		end := start + s.store.conf.BlockSize
 		if start >= s.uploaded && end <= offset {
-			if block != nil {
+			if block != nil || s.physicalWrites[i] != nil {
 				s.upload(i)
 			}
 			s.uploaded = end
@@ -554,6 +593,10 @@ func (s *wSlice) Abort() {
 		s.pages[i] = nil
 	}
 	if s.store.physical != nil {
+		for index, buffer := range s.physicalWrites {
+			buffer.Close()
+			delete(s.physicalWrites, index)
+		}
 		s.drainPhysicalWrites()
 		s.finished = false
 		return

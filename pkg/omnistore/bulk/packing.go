@@ -40,8 +40,8 @@ type Packer[T any] struct {
 	done    chan struct{}
 }
 
-func New[T any](open func(context.Context, T) (io.ReadCloser, error), publish func(context.Context, *packing.PackedChunk, []T) []error) (*Packer[T], error) {
-	engine, err := packing.NewEngine(context.Background(), packing.EngineConfig{})
+func New[T any](open func(context.Context, T) (io.ReadCloser, error), publish func(context.Context, *packing.PackedChunk, []T) []error, allocate packing.PayloadAllocator) (*Packer[T], error) {
+	engine, err := packing.NewEngine(context.Background(), packing.EngineConfig{Allocate: allocate})
 	if err != nil {
 		return nil, err
 	}

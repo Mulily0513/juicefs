@@ -586,6 +586,12 @@ func doSync(c *cli.Context) error {
 	if strings.HasSuffix(srcURL, "/") != strings.HasSuffix(dstURL, "/") {
 		logger.Fatalf("SRC and DST should both end with path separator or not!")
 	}
+	var registry *prometheus.Registry
+	if config.Manager == "" && !config.Dry {
+		registry = prometheus.NewRegistry()
+		config.Registerer = prometheus.WrapRegistererWithPrefix("juicefs_sync_",
+			prometheus.WrapRegistererWith(prometheus.Labels{"cmd": "sync", "pid": strconv.Itoa(os.Getpid())}, registry))
+	}
 	src, err := createSyncStorage(srcURL, config)
 	if err != nil {
 		return err
@@ -608,7 +614,7 @@ func doSync(c *cli.Context) error {
 		return err
 	}
 
-	if config.Manager == "" && !config.Dry {
+	if registry != nil {
 		var srcPath, dstPath string
 		if strings.HasPrefix(src.String(), "file://") {
 			srcPath = src.String()
@@ -618,9 +624,6 @@ func doSync(c *cli.Context) error {
 		}
 		srcPath = utils.RemovePassword(srcPath)
 		dstPath = utils.RemovePassword(dstPath)
-		registry := prometheus.NewRegistry()
-		config.Registerer = prometheus.WrapRegistererWithPrefix("juicefs_sync_",
-			prometheus.WrapRegistererWith(prometheus.Labels{"cmd": "sync", "pid": strconv.Itoa(os.Getpid())}, registry))
 		config.Registerer.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 		config.Registerer.MustRegister(collectors.NewGoCollector())
 		metricsAddr := exposeMetrics(c, config.Registerer, registry)

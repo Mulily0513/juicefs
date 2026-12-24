@@ -63,3 +63,45 @@ func (r *dataReader) omniSliceMaps(ctx context.Context, slices []meta.Slice, off
 	}
 	return nil, 0
 }
+
+func (r *dataReader) readPhysicalPage(ctx context.Context, slices []meta.Slice, offset uint32, size int) (*chunk.Page, int) {
+	if size == 0 {
+		return nil, 0
+	}
+	maps, status := r.omniSliceMaps(ctx, slices, offset, size)
+	if status != 0 {
+		return nil, 0
+	}
+	physical := r.store.(chunk.PhysicalChunkStore)
+	var position uint64
+	for _, slice := range slices {
+		end := position + uint64(slice.Len)
+		if uint64(offset) >= end {
+			position = end
+			continue
+		}
+		backing := maps[slice.Id]
+		if slice.Id != 0 && uint64(offset)+uint64(size) <= end && backing.Pending == nil && len(backing.Blocks) != 0 {
+			start := uint64(offset) - position + uint64(slice.Off)
+			length := slice.Size
+			if backing.SharedSize != 0 {
+				length = backing.SharedSize
+				start += uint64(backing.SharedOffset)
+			}
+			if start+uint64(size) <= uint64(length) {
+				if borrower, ok := physical.NewPhysicalReader(int(length), backing.Blocks).(chunk.PageBorrower); ok {
+					page, err := borrower.BorrowPage(ctx, int(start), size)
+					if err != nil {
+						return nil, 0
+					}
+					if page != nil {
+						return page, size
+					}
+				}
+			}
+		}
+		break
+	}
+	page := chunk.NewOffPage(size)
+	return page, r.readMapped(ctx, page, slices, offset, maps)
+}

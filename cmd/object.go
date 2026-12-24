@@ -41,6 +41,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/version"
 	"github.com/juicedata/juicefs/pkg/vfs"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/urfave/cli/v2"
 )
 
@@ -524,7 +525,7 @@ func (j *juiceFS) Shutdown() {
 	_ = j.jfs.Meta().Shutdown()
 }
 
-func newJFSWithPacking(endpoint string, bulkPacking bool) (object.ObjectStorage, error) {
+func newJFSWithPacking(endpoint string, bulkPacking bool, registerer prometheus.Registerer) (object.ObjectStorage, error) {
 	pid, uid, gid = uint32(os.Getpid()), uint32(utils.GetCurrentUID()), uint32(utils.GetCurrentGID())
 	if runtime.GOOS == "windows" && utils.IsWinAdminOrElevatedPrivilege() {
 		uid = 0
@@ -549,7 +550,7 @@ func newJFSWithPacking(endpoint string, bulkPacking bool) (object.ObjectStorage,
 		return nil, fmt.Errorf("load setting: %s", err)
 	}
 	chunkConf := getDefaultChunkConf(format)
-	store, closeData, packedWriter, packingJournal, err := openJFSData(format, metaCli, chunkConf, bulkPacking)
+	store, closeData, packedWriter, packingJournal, err := openJFSData(format, metaCli, chunkConf, bulkPacking, registerer)
 	if err != nil {
 		return nil, err
 	}
@@ -591,7 +592,7 @@ func newJFSWithPacking(endpoint string, bulkPacking bool) (object.ObjectStorage,
 }
 
 func newJFS(endpoint, accessKey, secretKey, token string) (object.ObjectStorage, error) {
-	return newJFSWithPacking(endpoint, false)
+	return newJFSWithPacking(endpoint, false, nil)
 }
 
 func init() {

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/omnistore/packing"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cast"
@@ -81,10 +82,11 @@ type Config struct {
 	CheckpointForceReset bool
 
 	rules             []rule
-	concurrentList    chan int              `json:"-"`
-	Registerer        prometheus.Registerer `json:"-"`
-	PublishPacked     PackingPublisher      `json:"-"`
-	CheckpointStorage object.ObjectStorage  `json:"-"`
+	concurrentList    chan int                 `json:"-"`
+	Registerer        prometheus.Registerer    `json:"-"`
+	PublishPacked     PackingPublisher         `json:"-"`
+	AllocatePacked    packing.PayloadAllocator `json:"-"`
+	CheckpointStorage object.ObjectStorage     `json:"-"`
 
 	clusterSource      string
 	clusterDestination string

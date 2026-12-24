@@ -97,6 +97,7 @@ type sliceReader struct {
 	block      *frange
 	state      sstate
 	page       *chunk.Page
+	pageBytes  int
 	indx       uint32
 	currentPos uint32
 	lastAccess time.Time
@@ -199,20 +200,39 @@ func (s *sliceReader) run() {
 		s.block.len = length - s.block.off
 	}
 	need := s.block.len
+	page := s.page
 	f.Unlock()
 
-	p := s.page.Slice(0, int(need))
-	defer p.Release()
-	var n int
-
 	ctx := context.WithValue(s.ctx, meta.CtxKey("inode"), inode) // Output inode in log for debugging
-	n = f.r.Read(ctx, p, slices, (uint32(s.block.off))%meta.ChunkSize)
+	offset := uint32(s.block.off) % meta.ChunkSize
+	var n int
+	var fetched *chunk.Page
+	if _, ok := f.r.store.(chunk.PhysicalChunkStore); ok {
+		fetched, n = f.r.readPhysicalPage(ctx, slices, offset, int(need))
+		defer func() {
+			if fetched != nil {
+				fetched.Release()
+			}
+		}()
+	} else {
+		p := page.Slice(0, int(need))
+		defer p.Release()
+		n = f.r.Read(ctx, p, slices, offset)
+	}
 
 	f.Lock()
 	if s.state != BUSY || f.shouldStop() {
 		s.done(0, 0)
 	}
 	if n == int(need) {
+		if fetched != nil {
+			if s.page != nil {
+				s.page.Release()
+			}
+			readBufferUsed.Add(int64(cap(fetched.Data) - s.pageBytes))
+			s.page, s.pageBytes = fetched, cap(fetched.Data)
+			fetched = nil
+		}
 		s.state = READY
 		s.currentPos = uint32(n)
 		s.file.tried = 0
@@ -270,8 +290,10 @@ func (s *sliceReader) delete() {
 	} else {
 		s.file.last = s.prev
 	}
-	readBufferUsed.Add(-int64(cap(s.page.Data)))
-	s.page.Release()
+	readBufferUsed.Add(-int64(s.pageBytes))
+	if s.page != nil {
+		s.page.Release()
+	}
 }
 
 type session struct {
@@ -323,13 +345,17 @@ func (f *fileReader) newSlice(block *frange) *sliceReader {
 	}
 	block.off = s.block.end()
 	block.len -= s.block.len
-	s.page = chunk.NewOffPage(int(s.block.len))
+	s.pageBytes = int(s.block.len)
+	if _, ok := f.r.store.(chunk.PhysicalChunkStore); !ok {
+		s.page = chunk.NewOffPage(s.pageBytes)
+		s.pageBytes = cap(s.page.Data)
+	}
 	s.cond = utils.NewCond(&f.Mutex)
 	s.prev = f.last
 	*(f.last) = s
 	f.last = &(s.next)
 	go s.run()
-	readBufferUsed.Add(int64(cap(s.page.Data)))
+	readBufferUsed.Add(int64(s.pageBytes))
 	return s
 }
 
@@ -854,6 +880,10 @@ func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.S
 	if status != 0 {
 		return 0
 	}
+	return r.readMapped(ctx, page, slices, offset, maps)
+}
+
+func (r *dataReader) readMapped(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32, maps map[uint64]meta.SliceStorage) int {
 	if len(slices) > 16 {
 		return r.readManySlices(ctx, page, slices, offset, maps)
 	}

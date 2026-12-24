@@ -32,6 +32,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/omnistore/storage"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/vfs"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func (j *juiceFS) publishPacked(ctx context.Context, prefix string, packed *packing.PackedChunk, files []object.Object) []error {
@@ -65,7 +66,7 @@ func (j *juiceFS) publishPackedFile(ctx meta.Context, key string, mtime time.Tim
 	return err
 }
 
-func openJFSData(format *meta.Format, metaCli meta.Meta, chunkConf *chunk.Config, bulkPacking bool) (chunk.ChunkStore, func(), *storage.PackedChunkWriter[meta.Context], meta.PackingJournal, error) {
+func openJFSData(format *meta.Format, metaCli meta.Meta, chunkConf *chunk.Config, bulkPacking bool, registerer prometheus.Registerer) (chunk.ChunkStore, func(), *storage.PackedChunkWriter[meta.Context], meta.PackingJournal, error) {
 	if bulkPacking && !format.IsOmniPacking() {
 		return nil, nil, nil, nil, fmt.Errorf("--pack-small-files requires a TiKV + Omni volume created with --omni-packing")
 	}
@@ -76,7 +77,7 @@ func openJFSData(format *meta.Format, metaCli meta.Meta, chunkConf *chunk.Config
 		}
 		return store, closeData, nil, nil, nil
 	}
-	store, native, closeData, err := openOmniVolume(format, chunkConf, nil)
+	store, native, closeData, err := openOmniVolume(format, chunkConf, registerer)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("object storage: %w", err)
 	}

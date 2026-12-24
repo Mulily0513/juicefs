@@ -41,10 +41,17 @@ func Open(endpoint string, registerer prometheus.Registerer) (omnistore.NativeCl
 			return nil, 0, fmt.Errorf("OMNISTORE_SDK_CONNECTIONS_PER_OSD must be between 1 and 64")
 		}
 	}
+	slots := 0
+	if value := os.Getenv("OMNISTORE_SDK_NATIVE_PAYLOAD_SLOTS"); value != "" {
+		slots, err = strconv.Atoi(value)
+		if err != nil || slots < 2 || slots > 32 {
+			return nil, 0, fmt.Errorf("OMNISTORE_SDK_NATIVE_PAYLOAD_SLOTS must be between 2 and 32")
+		}
+	}
 	client, err := omnistore.NewNative(omnistore.Config{
 		Monitors: parsed.Monitors, PoolID: parsed.PoolID,
 		RequestTimeout: 60 * time.Second, MaxRetries: 5,
-		ConnectionsPerOSD: connections, MetricsRegisterer: registerer,
+		ConnectionsPerOSD: connections, NativePayloadSlots: slots, MetricsRegisterer: registerer,
 		DataTransport: os.Getenv("OMNISTORE_SDK_DATA_TRANSPORT"),
 	})
 	return client, parsed.PoolID, err

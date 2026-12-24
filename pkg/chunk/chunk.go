@@ -27,6 +27,10 @@ type Reader interface {
 	ReadAt(ctx context.Context, p *Page, off int) (int, error)
 }
 
+type PageBorrower interface {
+	BorrowPage(ctx context.Context, off, size int) (*Page, error)
+}
+
 type Writer interface {
 	io.WriterAt
 	ID() uint64
