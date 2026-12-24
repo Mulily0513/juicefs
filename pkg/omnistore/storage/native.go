@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	sdk "omnistorage/sdk/go"
@@ -39,15 +40,42 @@ const (
 	BorrowedPage
 	PackingLease
 	PackingBufferFallback
+	LeaseEligible
 	payloadStages
 )
 
 type Store struct {
-	client   sdk.NativeClient
-	poolID   uint64
-	borrowed atomic.Bool
-	payload  [payloadStages]prometheus.Counter
+	client       sdk.NativeClient
+	pageClient   sdk.NativePageLeaseClient
+	poolID       uint64
+	borrowBudget int32
+	borrowed     atomic.Int32
+	borrowPages  atomic.Int32
+	borrowPeak   atomic.Int32
+	borrowHold   prometheus.Observer
+	payload      [payloadStages]prometheus.Counter
+	fallbacks    [fallbackReasons]struct{ count, bytes prometheus.Counter }
 }
+
+type FallbackReason int
+
+const (
+	BorrowBudget FallbackReason = iota
+	LeaseUnsupported
+	LeaseUnavailable
+	NonNativeReply
+	NativePoolExhausted
+	SmallRange
+	PhysicalBoundary
+	LogicalBoundary
+	CacheHit
+	CacheFill
+	PendingRead
+	CompactionRead
+	SmallWrite
+	WriteBuilderUnavailable
+	fallbackReasons
+)
 
 func (store *Store) RegisterMetrics(reg prometheus.Registerer) error {
 	if reg == nil {
@@ -60,10 +88,34 @@ func (store *Store) RegisterMetrics(reg prometheus.Registerer) error {
 	if err := reg.Register(counters); err != nil {
 		return err
 	}
-	for index, stage := range [payloadStages]string{"ingress_copy", "page_copy", "cache_admission_copy", "borrowed_page", "packing_lease", "packing_buffer_fallback"} {
+	for index, stage := range [payloadStages]string{"ingress_copy", "page_copy", "cache_admission_copy", "borrowed_page", "packing_lease", "packing_buffer_fallback", "lease_eligible"} {
 		store.payload[index] = counters.WithLabelValues(stage)
 	}
+	counts := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "omnistore_juicefs_payload_fallback_total", Help: "Payload path decisions by reason."}, []string{"reason"})
+	bytes := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "omnistore_juicefs_payload_fallback_bytes_total", Help: "Logical bytes affected by payload path decisions."}, []string{"reason"})
+	hold := prometheus.NewHistogram(prometheus.HistogramOpts{Name: "omnistore_juicefs_borrowed_page_hold_seconds", Help: "Time from receiving a Native page to releasing its final reference.", Buckets: prometheus.ExponentialBuckets(0.0001, 4, 10)})
+	for _, collector := range []prometheus.Collector{counts, bytes, hold,
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "omnistore_juicefs_borrowed_page_budget", Help: "Maximum outstanding Native page admissions."}, func() float64 { return float64(store.borrowBudget) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "omnistore_juicefs_borrowed_pages_outstanding", Help: "Current Native pages handed to readers."}, func() float64 { return float64(store.borrowPages.Load()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "omnistore_juicefs_borrowed_pages_peak", Help: "Peak Native pages handed to readers."}, func() float64 { return float64(store.borrowPeak.Load()) }),
+	} {
+		if err := reg.Register(collector); err != nil {
+			return err
+		}
+	}
+	for index, reason := range [fallbackReasons]string{"borrow_budget", "lease_unsupported", "lease_unavailable", "non_native_reply", "native_pool_exhausted", "small_range", "physical_boundary", "logical_boundary", "cache_hit", "cache_fill", "pending", "compaction", "small_write", "write_builder_unavailable"} {
+		store.fallbacks[index].count = counts.WithLabelValues(reason)
+		store.fallbacks[index].bytes = bytes.WithLabelValues(reason)
+	}
+	store.borrowHold = hold
 	return nil
+}
+
+func (store *Store) ObserveFallback(reason FallbackReason, size int) {
+	if metrics := store.fallbacks[reason]; metrics.count != nil && size > 0 {
+		metrics.count.Inc()
+		metrics.bytes.Add(float64(size))
+	}
 }
 
 func (store *Store) ObservePayload(stage PayloadStage, size int) {
@@ -76,7 +128,12 @@ func New(client sdk.NativeClient, poolID uint64) (*Store, error) {
 	if client == nil || poolID == 0 {
 		return nil, syscall.EINVAL
 	}
-	return &Store{client: client, poolID: poolID}, nil
+	store := &Store{client: client, poolID: poolID}
+	if pages, ok := client.(sdk.NativePageLeaseClient); ok {
+		store.pageClient = pages
+		store.borrowBudget = int32(pages.SharedReadLeaseSlots() / 2)
+	}
+	return store, nil
 }
 
 func (store *Store) ref(id uint64) sdk.NativeChunkRef {
@@ -99,7 +156,15 @@ func (buffer *WriteBuffer) WithWritableBytes(fill func([]byte) error) error {
 func (buffer *WriteBuffer) Close() { buffer.lease.Close() }
 
 func (store *Store) AcquireWriteBuffer(ctx context.Context, size uint32) (*WriteBuffer, error) {
-	lease, err := acquireWriteLease(ctx, store.client, size)
+	builder, ok := store.client.(sdk.NativeWriteBuilderClient)
+	if !ok {
+		return nil, nil
+	}
+	lease, err := builder.AcquireWriteBuilder(ctx, size)
+	if errors.Is(err, sdk.ErrUnsupported) || errors.Is(err, sdk.ErrUnavailable) {
+		store.ObserveFallback(WriteBuilderUnavailable, int(size))
+		return nil, nil
+	}
 	if lease == nil || err != nil {
 		return nil, err
 	}
@@ -143,17 +208,40 @@ func (store *Store) ReadAt(ctx context.Context, id uint64, off uint32, dst []byt
 }
 
 func (store *Store) BorrowRead(ctx context.Context, id uint64, off, size uint32) ([]byte, func(), error) {
-	client, ok := store.client.(sdk.NativeLeaseClient)
-	if !ok || size < 1<<20 || !store.borrowed.CompareAndSwap(false, true) {
+	if size < 1<<20 {
+		store.ObserveFallback(SmallRange, int(size))
 		return nil, nil, nil
 	}
-	lease, err := client.ReadLease(ctx, store.ref(id), off, size)
+	if store.pageClient == nil || store.borrowBudget == 0 {
+		store.ObserveFallback(LeaseUnsupported, int(size))
+		return nil, nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	store.ObservePayload(LeaseEligible, int(size))
+	for active := store.borrowed.Load(); ; active = store.borrowed.Load() {
+		if active >= store.borrowBudget {
+			store.ObserveFallback(BorrowBudget, int(size))
+			return nil, nil, nil
+		}
+		if store.borrowed.CompareAndSwap(active, active+1) {
+			break
+		}
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			store.borrowed.Add(-1)
+		}
+	}()
+	lease, err := store.pageClient.ReadPageLease(ctx, store.ref(id), off, size)
 	if lease != nil {
 		defer lease.Close()
 	}
 	if err != nil {
-		store.borrowed.Store(false)
 		if errors.Is(err, sdk.ErrUnavailable) {
+			store.ObserveFallback(LeaseUnavailable, int(size))
 			return nil, nil, nil
 		}
 		if errors.Is(err, io.EOF) {
@@ -161,24 +249,45 @@ func (store *Store) BorrowRead(ctx context.Context, id uint64, off, size uint32)
 		}
 		return nil, nil, err
 	}
-	transfer, ok := lease.(sdk.TransferableReadLease)
-	if !ok {
-		store.borrowed.Store(false)
-		return nil, nil, nil
+	if lease == nil {
+		return nil, nil, io.ErrUnexpectedEOF
 	}
-	data, release, err := transfer.TakeBytes()
+	native := lease.NativeBacked()
+	data, release, err := lease.TakeBytes()
 	if err != nil {
-		store.borrowed.Store(false)
 		return nil, nil, err
 	}
 	if len(data) != int(size) {
 		release()
-		store.borrowed.Store(false)
 		return nil, nil, io.ErrUnexpectedEOF
+	}
+	if !native {
+		release()
+		reason := NonNativeReply
+		if lease.NativeSlotUnavailable() {
+			reason = NativePoolExhausted
+		}
+		store.ObserveFallback(reason, len(data))
+		return data[:len(data):len(data)], nil, nil
+	}
+	handedOff = true
+	active := store.borrowPages.Add(1)
+	for peak := store.borrowPeak.Load(); peak < active; peak = store.borrowPeak.Load() {
+		if store.borrowPeak.CompareAndSwap(peak, active) {
+			break
+		}
+	}
+	var started time.Time
+	if store.borrowHold != nil {
+		started = time.Now()
 	}
 	return data[:len(data):len(data)], sync.OnceFunc(func() {
 		release()
-		store.borrowed.Store(false)
+		store.borrowPages.Add(-1)
+		store.borrowed.Add(-1)
+		if store.borrowHold != nil {
+			store.borrowHold.Observe(time.Since(started).Seconds())
+		}
 	}), nil
 }
 

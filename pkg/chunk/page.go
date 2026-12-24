@@ -48,6 +48,8 @@ func newOwnedPage(data []byte, release func()) *Page {
 	return &Page{refs: 1, Data: data, release: release}
 }
 
+func (p *Page) HasExternalOwner() bool { return p != nil && p.release != nil }
+
 func NewOffPage(size int) *Page {
 	if size <= 0 {
 		panic("size of page should > 0")

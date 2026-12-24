@@ -81,6 +81,13 @@ func (r *dataReader) readPhysicalPage(ctx context.Context, slices []meta.Slice, 
 			continue
 		}
 		backing := maps[slice.Id]
+		if observer, ok := physical.(chunk.PhysicalReadObserver); ok {
+			if backing.Pending != nil {
+				observer.ObservePhysicalRead(chunk.PhysicalReadPending, size)
+			} else if uint64(offset)+uint64(size) > end {
+				observer.ObservePhysicalRead(chunk.PhysicalReadLogicalBoundary, size)
+			}
+		}
 		if slice.Id != 0 && uint64(offset)+uint64(size) <= end && backing.Pending == nil && len(backing.Blocks) != 0 {
 			start := uint64(offset) - position + uint64(slice.Off)
 			length := slice.Size

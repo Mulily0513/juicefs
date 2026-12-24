@@ -118,14 +118,21 @@ VFS ──Slice 解析与读写生命周期── Chunk / Meta
 ## Native Payload 生命周期
 
 普通 FUSE Write 和 S3 PUT 将入口数据填进当前物理块的可写租约。租约
-来自 `pkg/omnistore/storage`，`wSlice` 保持其所有权直至 Flush/Finish 或
-Abort。租约可用时不构造用于上传的中间 Page；多个小写、覆盖和尾块沿用
-同一个块，提交时封存实际长度。TCP 或资源不足沿用普通 Page；Pending
+来自 `pkg/omnistore/storage`，`wSlice` 保持其所有权直至上传移交或 Abort。
+只有从物理块起点开始、首段至少 `min(128 KiB, blockSize)` 的普通写才尝试
+申请共享槽；补洞和已有普通 Page 不切换到租约。同一个块后续写入沿用
+其已有缓冲，提交时封存实际长度。TCP 或资源不足沿用普通 Page；Pending
 写入 TiKV 仍需产生独立的元数据存储值。
 
 单物理块、无空洞的大块读取可以由 VFS Page 接管只读租约。Page 的最后一个
-引用（包括 Slice 子页）释放后归还该槽位。每个 Storage 同时只保留一个借用
-Page；需要填充长期块缓存时复制到普通 Page，不将 Native 租约留在块缓存。
+引用（包括 Slice 子页）释放后归还该槽位。每个 Storage 用原子操作在发起
+读取前预留预算，从原先一个借用 Page 改为 `floor((SDK 槽数 - 2) / 2)`：
+默认 8 槽允许 3 页，16 槽允许 7 页。SDK 保留最终准入权：长驻 Page 和普通
+写构建器仅能使用共享槽，短读和 Packing 分别可以使用专用读槽和写槽。
+无预算或槽位时走兼容路径；若 SDK 已返回 Go 数据，直接使用，不重新发请求。
+读到尾部且无使用者的 Native READY Page 立即丢弃；现有空闲扫描在约一秒的
+空闲阈值后尝试回收其余 Native READY Page，不强制回收活引用。预读共用预算；
+需要长期缓存时复制到普通 Page，不将 Native 租约留在块缓存。
 缓存命中、拼接多个逻辑区间及小读仍可走原有的 `ReadAt`；FUSE 和 HTTP 调用者
 提供的目标缓冲仍需复制，不能把这两条入口宣称为绝对零拷贝。
 
@@ -145,7 +152,7 @@ TCP 或获得不到租约时复用单个有界 Go 打包缓冲。Journal、Pin�
 | Bulk Packing | `io.ReadFull` 直接填最终目标偏移；Packing 侧持有租约直到用已注册的 Intent 交给 SDK。 |
 | Pending Packing | TiKV 返回的源数据填入同一目标缓冲；仍需复制 TiKV 响应，消除的是整个 PackedChunk 的二次准备。 |
 | Compaction | 保留原有跨 Slice 拼接、临时 Page 与提交契约；其输出可以进入普通写租约，但源读取和拼装仍可能复制。 |
-| 缓存与预读 | Singleflight、预读和长驻缓存仍使用普通 Page；短租约填充长期缓存需复制一次，命中不占 Native 槽位。 |
+| 缓存与预读 | 预读可以借用共享槽，受相同预算和空闲回收管理；长驻缓存只留普通 Page，命中不占 Native 槽位。 |
 | TCP / 旧协议 / 小块与资源不足 | 原接口继续可用；不保证用户态零拷贝。普通 TCP Socket 的内核数据路径不在本轮优化范围。 |
 
 Bulk 复用 `sync --metrics`，Pending 可指定 `pack-pending --metrics`；
@@ -202,3 +209,62 @@ MiB/s，租约版 3.66 / 3.70 MiB/s。租约版两轮均观察到 64 MiB
 采样的累计 Go 分配为 317 / 346 MB 与 405 / 400 MB（未隔离指标注册自身
 开销，不能归因于复制路径）。注册区 32 MiB，第一轮租约版峰值 2 槽
 （8 MiB）。此样本验证拷贝减少，不证明总体性能提升。
+
+### 共享槽预算复验
+
+在同一 WSL 三副本 Soft-RoCE + SPDK `io_uring` 集群内比较单 Borrower 和
+共享槽预算，每个配置各两轮，顺序 ABBA，启用相同 Fsync 策略。64 MiB
+顺序 FUSE 读取和混合读写均逐字节比对；混合场景为 8 个读线程加 4 个小文件
+写线程，写入 128 × 32 KiB。以下是两轮实测值，不是置信区间。
+
+| 指标 | 8 槽：旧 → 新 | 16 槽：旧 → 新 |
+| --- | --- | --- |
+| 顺序借用字节 | 8 / 12 → 35.875 / 31.875 MiB | 8 / 8 → 59.875 / 55.875 MiB |
+| 顺序 `ReadAt` 拷贝 | 55.875 / 51.875 → 28 / 32 MiB | 55.875 / 55.875 → 4 / 8 MiB |
+| 顺序读吞吐 | 554.7 / 716.9 → 653.3 / 506.1 MiB/s | 644.8 / 696.9 → 656.0 / 84.0 MiB/s |
+| 顺序读进程 CPU | 0.09 / 0.10 → 0.08 / 0.08 s | 0.09 / 0.09 → 0.07 / 0.10 s |
+| 顺序读 Go 累计分配 | 41.3 / 41.0 → 29.6 / 37.0 MB | 41.5 / 41.4 → 7.5 / 12.0 MB |
+| 顺序写 Native Prepare 拷贝 | 0 / 0 → 12 / 8 MiB | 0 / 0 → 0 / 0 MiB |
+| 混合读吞吐 | 873 / 794 → 1031 / 924 MiB/s | 1042 / 982 → 1180 / 1106 MiB/s |
+| 混合 ReadAt 拷贝 | 19.75 / 67.63 → 55.75 / 63.63 MiB | 111.13 / 115.13 → 67.5 / 63.63 MiB |
+| 混合进程 CPU | 0.53 / 0.48 → 0.44 / 0.44 s | 0.44 / 0.42 → 0.41 / 0.40 s |
+| 混合 Go 累计分配 | 217 / 166 → 157 / 136 MB | 137 / 137 → 87 / 91 MB |
+| 混合读 P50 / P99 | 1.06–1.20 / 90–91 → 1.07–1.32 / 69–94 ms | 1.54–1.97 / 62–63 → 1.36–2.25 / 60–64 ms |
+| 混合 Fsync P50 / P99 | 7.03–7.39 / 17–37 → 7.00–7.91 / 13–27 ms | 7.35–7.56 / 17–28 → 7.31–7.35 / 14–33 ms |
+
+按可申请借用的读取字节计算，新版顺序覆盖率为 8 槽约 50–56%、16 槽约
+87–94%；混合约 22%、44–47%。基线没有 eligible 计数，顺序仅以 64 MiB
+负载为分母：8 槽约 13–19% → 50–56%，16 槽约 13% → 87–94%。顺序读
+Native 占用峰值是 6 / 8 槽（24 / 32 MiB），混合是 7 / 15 槽
+（28 / 60 MiB）；注册量分别仍为 32 / 64 MiB。顺序读租约平均持有约
+11–14 ms。预算拒绝是主要退化原因；混合各有一轮出现一次共享槽耗尽，
+SDK 仍完成读写。8 槽给写入保留推进资源的代价是普通构建器更容易回退，
+后续上传可能需要 Native Prepare 拷贝。16 槽仍出现一轮低吞吐；没有系统
+调度或设备时间线能解释该异常，不把减少拷贝等同于稳定吞吐改善。
+
+`lease_eligible` 是进入借用准入的字节，不是线上的 Split 字节；后者需看
+OSD 传输计数。Fallback 以固定原因记录次数和逻辑字节：预算、共享槽耗尽、
+SDK 不支持/不可用、非 Native 回包、小范围、逻辑/物理边界、缓存命中/填充、
+Pending、Compaction，以及小写和写构建器不可用。计数可能重叠，不应相加。
+非 Native 回包不再细分 Auto 选择 TCP、Legacy 和非 Split；Shared Slice
+可按单一物理区间使用租约，未独立计量。内核、TiKV 响应及适配器复制不因
+SDK Lease 或 Split 指标增加而消失。
+
+实验记录位于 WSL 两仓同级 `.cache/lease-tools/`：`shared-slots-final.log`
+（Native/SDK 和 race）、`shared-slots-jfs-full.log`（Redis 相关包），
+`juicefs-rdma.bs8EOe`（RDMA FUSE/S3、共享槽耗尽与取消）、
+`juicefs-rdma.veRoCZ`（TCP FUSE/S3）、`juicefs-rdma.ZWgBEV` / `ESrEeO`
+（8/16 槽顺序）和 `juicefs-rdma.E8wJlq` / `VqlXKx`（8/16 槽混合）。
+共享槽占满时，实际集群测试核对短读、写保留槽的三副本写入、Client Close
+后租约内容及最后释放。`juicefs-rdma.NWbJIQ` 用新版复跑了 TiKV Bulk
+和 Pending（含 Shared Slice、逐字节校验、Fsync、重挂载与 Gateway 重启）；
+`non-omni.wvehNV` 验证 SQLite + file 后端数据不变。Compaction 与三副本
+部分失败重试分别由 VFS 和 SDK 单测覆盖。
+
+`juicefs-rdma.gxBrJO` 在默认 8 槽下用相同配置复跑 Bulk ABBA：吞吐旧版
+4.80 / 5.17 MiB/s，新版 5.02 / 5.25 MiB/s，四轮逐字节比对通过。新版两轮
+均为 64 MiB `packing_lease`、0 `packing_buffer_fallback`、峰值 2 槽；
+`native_prepare_copy` 为 72,794 / 54,874 字节，是 SDK 全进程计数，不能都
+归因到打包。CPU 旧版 5.02 / 4.77 s、新版 5.09 / 4.79 s。该结果证明
+Packing 保留 Native 构建路径，不证明稳定提速。未单独测量 Pending 的性能、
+实际 Journal 操作与普通写构建器长时间争用同一客户端，或物理 RNIC / NVMe。

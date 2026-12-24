@@ -58,6 +58,7 @@ func compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id 
 	ctx := meta.Background()
 
 	var pos int
+	observer, _ := store.(chunk.PhysicalReadObserver)
 	for i, s := range slices {
 		if s.Id == 0 {
 			_, err := writer.WriteAt(make([]byte, int(s.Len)), int64(pos))
@@ -77,6 +78,9 @@ func compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id 
 				p.Release()
 				writer.Abort()
 				return nil, err
+			}
+			if observer != nil {
+				observer.ObservePhysicalRead(chunk.PhysicalReadCompaction, l)
 			}
 			_, err := writer.WriteAt(p.Data, int64(pos+read))
 			p.Release()

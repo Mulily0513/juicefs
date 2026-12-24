@@ -31,6 +31,18 @@ type PageBorrower interface {
 	BorrowPage(ctx context.Context, off, size int) (*Page, error)
 }
 
+type PhysicalReadKind uint8
+
+const (
+	PhysicalReadLogicalBoundary PhysicalReadKind = iota
+	PhysicalReadPending
+	PhysicalReadCompaction
+)
+
+type PhysicalReadObserver interface {
+	ObservePhysicalRead(PhysicalReadKind, int)
+}
+
 type Writer interface {
 	io.WriterAt
 	ID() uint64

@@ -57,6 +57,13 @@ func (store *physicalChunkStore) NewPhysicalReader(length int, blocks []uint64) 
 	return &rSlice{length: length, store: store.cachedStore, physicalBlocks: blocks}
 }
 
+func (store *physicalChunkStore) ObservePhysicalRead(kind PhysicalReadKind, size int) {
+	reasons := [...]storage.FallbackReason{PhysicalReadLogicalBoundary: storage.LogicalBoundary, PhysicalReadPending: storage.PendingRead, PhysicalReadCompaction: storage.CompactionRead}
+	if int(kind) < len(reasons) {
+		store.physical.data.ObserveFallback(reasons[kind], size)
+	}
+}
+
 func (store *physicalChunkStore) visitPhysicalCache(size uint32, blocks []uint64, parts []Range, visit func(*rSlice, int, string) error) error {
 	reader := &rSlice{length: int(size), store: store.cachedStore, physicalBlocks: blocks}
 	for _, index := range reader.blockIndexes(parts) {
@@ -81,6 +88,7 @@ func (store *physicalChunkStore) FillPhysicalCache(ctx context.Context, size uin
 		page := NewOffPage(reader.blockSize(index))
 		defer page.Release()
 		block, err := store.group.Execute(key, func() (*Page, error) {
+			store.physical.data.ObserveFallback(storage.CacheFill, len(page.Data))
 			page.Acquire()
 			_, err := store.getPhysical(ctx, blocks[index], 0, page.Data)
 			return page, err
@@ -139,12 +147,17 @@ func (s *wSlice) observePhysicalPageCopy(size int) {
 	s.store.physical.data.ObservePayload(storage.PageCopy, size)
 }
 
-func (s *wSlice) writePhysicalBlock(index, offset int, source []byte) (int, error) {
+func (s *wSlice) writePhysicalBlock(index, offset int, source []byte, allowLease bool) (int, error) {
 	if s.pages[index] != nil {
 		return 0, nil
 	}
 	buffer := s.physicalWrites[index]
 	if buffer == nil {
+		initial := min(len(source), s.store.conf.BlockSize-offset)
+		if !allowLease || offset != 0 || initial < min(128<<10, s.store.conf.BlockSize) {
+			s.store.physical.data.ObserveFallback(storage.SmallWrite, initial)
+			return 0, nil
+		}
 		var err error
 		buffer, err = s.store.physical.data.AcquireWriteBuffer(context.Background(), uint32(s.store.conf.BlockSize))
 		if err != nil || buffer == nil {
@@ -226,6 +239,7 @@ func (s *rSlice) readPhysical(ctx context.Context, page *Page, index, off int, k
 		page.Acquire()
 		_, err := s.store.getPhysical(ctx, s.physicalBlocks[index], 0, page.Data)
 		if err == nil && s.store.shouldCache(len(page.Data)) {
+			s.store.physical.data.ObserveFallback(storage.CacheFill, len(page.Data))
 			s.store.bcache.cache(key, page, false, !s.store.conf.OSCache)
 		}
 		return page, err
@@ -266,6 +280,7 @@ func (s *rSlice) BorrowPage(ctx context.Context, off, size int) (*Page, error) {
 	index := s.index(off)
 	blockOff := off % store.conf.BlockSize
 	if size > s.blockSize(index)-blockOff || index >= len(s.physicalBlocks) || s.physicalBlocks[index] == 0 {
+		store.physical.data.ObserveFallback(storage.PhysicalBoundary, size)
 		return nil, nil
 	}
 	if store.conf.CacheEnabled() {
@@ -286,13 +301,23 @@ func (s *rSlice) BorrowPage(ctx context.Context, off, size int) (*Page, error) {
 	}
 	started := time.Now()
 	data, release, err := store.physical.data.BorrowRead(request, s.physicalBlocks[index], uint32(blockOff), uint32(size))
-	if err != nil || release != nil {
+	if err != nil || data != nil {
 		store.observePhysical("GET", len(data), started, err)
 	}
 	if release == nil {
-		return nil, err
+		if data == nil {
+			return nil, err
+		}
+		if blockOff == 0 && size == s.blockSize(index) && store.conf.CacheEnabled() && store.shouldCache(size) {
+			page := NewPage(data)
+			store.physical.data.ObserveFallback(storage.CacheFill, size)
+			store.bcache.cache(s.key(index), page, false, !store.conf.OSCache)
+			return page, nil
+		}
+		return NewPage(data), nil
 	}
 	if blockOff == 0 && size == s.blockSize(index) && store.conf.CacheEnabled() && store.shouldCache(size) {
+		store.physical.data.ObserveFallback(storage.CacheFill, size)
 		cached := NewOffPage(size)
 		store.physical.data.ObservePayload(storage.CacheAdmissionCopy, copy(cached.Data, data))
 		store.bcache.cache(s.key(index), cached, false, !store.conf.OSCache)

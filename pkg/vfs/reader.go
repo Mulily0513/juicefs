@@ -98,6 +98,7 @@ type sliceReader struct {
 	state      sstate
 	page       *chunk.Page
 	pageBytes  int
+	consumed   bool
 	indx       uint32
 	currentPos uint32
 	lastAccess time.Time
@@ -231,6 +232,7 @@ func (s *sliceReader) run() {
 			}
 			readBufferUsed.Add(int64(cap(fetched.Data) - s.pageBytes))
 			s.page, s.pageBytes = fetched, cap(fetched.Data)
+			s.consumed = false
 			fetched = nil
 		}
 		s.state = READY
@@ -517,7 +519,11 @@ func (f *fileReader) releaseIdleBuffer() {
 		idle /= time.Duration(used / int64(f.r.readAheadTotal))
 	}
 	f.visit(func(s *sliceReader) bool {
-		if !s.state.valid() || s.lastAccess.Add(idle).Before(now) || !f.need(s.block) {
+		pageIdle := idle
+		if s.state == READY && s.page.HasExternalOwner() {
+			pageIdle = min(time.Second, pageIdle)
+		}
+		if !s.state.valid() || s.lastAccess.Add(pageIdle).Before(now) || !f.need(s.block) {
 			s.drop()
 		}
 		return true
@@ -644,6 +650,9 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int, 
 				req.len = f.length - s.block.off - req.off
 			}
 			n += copy(buf[n:], s.page.Data[req.off:req.end()])
+			if s.page.HasExternalOwner() && req.end() == s.block.len {
+				s.consumed = true
+			}
 		}
 	}
 	return n, 0
@@ -689,7 +698,7 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
 		for _, req := range reqs {
 			s := req.s
 			s.refs--
-			if s.refs == 0 && s.state == INVALID {
+			if s.refs == 0 && (s.state == INVALID || (s.state == READY && s.consumed)) {
 				s.delete()
 			}
 		}

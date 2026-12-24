@@ -33,6 +33,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/compress"
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/omnistore/storage"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juju/ratelimit"
 	"github.com/prometheus/client_golang/prometheus"
@@ -139,6 +140,9 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 			if err == nil {
 				s.store.cacheHits.Add(1)
 				s.store.cacheHitBytes.Add(float64(n))
+				if s.store.physical != nil {
+					s.store.physical.data.ObserveFallback(storage.CacheHit, n)
+				}
 				s.store.cacheReadHist.Observe(time.Since(start).Seconds())
 				return n, nil
 			}
@@ -291,6 +295,10 @@ func (s *wSlice) CopyBufferedData(dst []byte) bool {
 }
 
 func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
+	return s.writeAt(p, off, true)
+}
+
+func (s *wSlice) writeAt(p []byte, off int64, allowLease bool) (n int, err error) {
 	if int(off)+len(p) > chunkSize {
 		return 0, fmt.Errorf("write out of chunk boundary: %d > %d", int(off)+len(p), chunkSize)
 	}
@@ -301,7 +309,7 @@ func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
 	// Fill previous blocks with zeros
 	if s.length < int(off) {
 		zeros := make([]byte, int(off)-s.length)
-		if _, err := s.WriteAt(zeros, int64(s.length)); err != nil {
+		if _, err := s.writeAt(zeros, int64(s.length), false); err != nil {
 			return 0, err
 		}
 	}
@@ -310,7 +318,7 @@ func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
 		indx := s.index(int(off) + n)
 		boff := (int(off) + n) % s.store.conf.BlockSize
 		if s.store.physical != nil {
-			written, err := s.writePhysicalBlock(indx, boff, p[n:])
+			written, err := s.writePhysicalBlock(indx, boff, p[n:], allowLease)
 			if err != nil {
 				if n != 0 {
 					s.length = max(s.length, int(off)+n)
