@@ -57,7 +57,7 @@ func (client vfsPageClient) ReadPageLease(context.Context, omnistore.NativeChunk
 
 func TestOmniReadyPageRetirement(t *testing.T) {
 	const size = 1 << 20
-	for _, mode := range []string{"consumed", "idle with live reader"} {
+	for _, mode := range []string{"consumed", "idle with live reader", "invalidate", "truncate", "close"} {
 		t.Run(mode, func(t *testing.T) {
 			releases := 0
 			payload := bytes.Repeat([]byte{0x5d}, size)
@@ -75,7 +75,8 @@ func TestOmniReadyPageRetirement(t *testing.T) {
 					subpage.Release()
 				}
 			})
-			file := &fileReader{length: size * 4, r: &dataReader{blockSize: size, bufferSize: 64 << 20, readAheadTotal: 64 << 20, maxRequests: 1}}
+			file := &fileReader{inode: 7, refs: 1, length: size * 4, r: &dataReader{blockSize: size, bufferSize: 64 << 20, readAheadTotal: 64 << 20, maxRequests: 1}}
+			file.r.files = map[Ino]*fileReader{file.inode: file}
 			ready := &sliceReader{file: file, block: &frange{len: size}, state: READY, page: page, pageBytes: size, lastAccess: time.Now(), prev: &file.slices}
 			file.slices, file.last = ready, &ready.next
 			readBufferUsed.Add(size)
@@ -84,7 +85,8 @@ func TestOmniReadyPageRetirement(t *testing.T) {
 					ready.delete()
 				}
 			})
-			if mode == "consumed" {
+			switch mode {
+			case "consumed":
 				result := make([]byte, size)
 				count, errno := file.Read(meta.Background(), 0, result[:size/2])
 				require.Zero(t, errno)
@@ -94,7 +96,7 @@ func TestOmniReadyPageRetirement(t *testing.T) {
 				require.Zero(t, errno)
 				require.Equal(t, size/2, count)
 				require.Equal(t, payload, result)
-			} else {
+			case "idle with live reader":
 				file.sessions[0] = session{total: size, readahead: size}
 				ready.lastAccess = time.Now().Add(-2 * time.Second)
 				ready.refs = 1
@@ -104,6 +106,14 @@ func TestOmniReadyPageRetirement(t *testing.T) {
 				require.Zero(t, releases)
 				ready.refs = 0
 				file.releaseIdleBuffer()
+			case "invalidate":
+				file.r.Invalidate(file.inode, size/2, size/2)
+			case "truncate":
+				file.r.Truncate(file.inode, size/2)
+				require.EqualValues(t, size/2, file.length)
+			case "close":
+				file.Close(meta.Background())
+				require.NotContains(t, file.r.files, file.inode)
 			}
 			require.Nil(t, file.slices)
 			require.Zero(t, releases)

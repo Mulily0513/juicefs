@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -19,6 +20,7 @@ type borrowSDK struct {
 	fallback  bool
 	transport string
 	exhausted bool
+	started   chan struct{}
 }
 
 type borrowLease struct {
@@ -44,7 +46,12 @@ func (lease borrowLease) TakeBytes() ([]byte, func(), error) {
 
 func (client *borrowSDK) SharedReadLeaseSlots() int { return client.shared }
 
-func (client *borrowSDK) ReadPageLease(_ context.Context, _ sdk.NativeChunkRef, _, size uint32) (sdk.PageReadLease, error) {
+func (client *borrowSDK) ReadPageLease(ctx context.Context, ref sdk.NativeChunkRef, _, size uint32) (sdk.PageReadLease, error) {
+	if client.started != nil && ref.ChunkID == 1 {
+		close(client.started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return borrowLease{data: make([]byte, size, size+1), native: !client.fallback, transport: client.transport, exhausted: client.exhausted, release: func() { client.releases.Add(1) }}, nil
 }
 
@@ -97,6 +104,45 @@ func TestBorrowReadReleaseDoesNotClearNewBorrower(t *testing.T) {
 	require.EqualValues(t, 1, client.releases.Load())
 	releaseSecond()
 	require.EqualValues(t, 2, client.releases.Load())
+}
+
+func TestBorrowReadCancelRestoresInFlightBudget(t *testing.T) {
+	const size = 1 << 20
+	client := &borrowSDK{shared: 2, started: make(chan struct{})}
+	store, err := New(client, 1)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, release, err := store.BorrowRead(ctx, 1, 0, size)
+		if release != nil {
+			release()
+		}
+		done <- err
+	}()
+	select {
+	case <-client.started:
+	case <-ctx.Done():
+		t.Fatal("read did not reach SDK")
+	}
+	data, release, err := store.BorrowRead(ctx, 2, 0, size)
+	require.NoError(t, err)
+	require.Nil(t, data)
+	require.Nil(t, release)
+	require.EqualValues(t, 1, store.borrowed.Load())
+	require.Zero(t, store.borrowPages.Load())
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.Zero(t, store.borrowed.Load())
+	require.Zero(t, client.releases.Load())
+	data, release, err = store.BorrowRead(context.Background(), 2, 0, size)
+	require.NoError(t, err)
+	require.Len(t, data, size)
+	require.NotNil(t, release)
+	release()
+	require.Zero(t, store.borrowed.Load())
+	require.EqualValues(t, 1, client.releases.Load())
 }
 
 func TestBorrowReadConcurrentCapacityAndRecovery(t *testing.T) {
