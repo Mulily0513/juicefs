@@ -271,8 +271,8 @@ Pending、Compaction，以及小写和写构建器不可用。成功回包按实
 归因到打包。CPU 旧版 5.02 / 4.77 s、新版 5.09 / 4.79 s。该结果证明
 Packing 保留 Native 构建路径，不证明稳定提速。`juicefs-rdma.ouecXa`
 在同一 SDK 客户端的两个共享槽被普通构建器占住时，用剩余写槽完成真实 TiKV
-Journal 登记、三副本写入、接管和逐字节读回。未做长时间争用、独立 Pending
-性能基准或物理 RNIC / NVMe 测试。
+Journal 登记、三副本写入、接管和逐字节读回。未做长时间争用或物理
+RNIC / NVMe 测试。
 
 指标复验：`juicefs-rdma.RSgePM` 的 Auto→TCP、`juicefs-rdma.bsBKMO`
 的 Legacy RDMA 均通过 FUSE/S3，分别采到 9,306,112 字节的对应回包指标；
@@ -280,3 +280,35 @@ Journal 登记、三副本写入、接管和逐字节读回。未做长时间争
 逐字节核对两个共享范围，`slice_subrange` 记录 8,192 字节。
 `vfs-native-retirement.log` 的三次 race 测试覆盖部分消费、读到末尾、
 READY 预读页空闲回收及活引用仍能读、最后一个子页释放后才归还租约。
+
+### 最终版本复验
+
+`juicefs-rdma.IEUFJn/run.log` 在 16 槽配置下以 256 MiB 文件复跑顺序
+FUSE 读写 ABBA，四轮逐字节校验通过：
+
+| 顺序读指标 | 基线两轮 | 新版两轮 |
+| --- | --- | --- |
+| `ReadAt` 拷贝 | 223.875 / 223.875 MiB | 28 / 20 MiB |
+| 借用字节 | 32 / 32 MiB | 227.875 / 235.875 MiB |
+| 进程 CPU | 0.28 / 0.28 s | 0.22 / 0.24 s |
+| Go 累计分配 | 42.3 / 42.4 MB | 13.7 / 14.2 MB |
+| 吞吐 | 844.4 / 845.0 MiB/s | 896.8 / 826.6 MiB/s |
+
+未复现 64 MiB 对照中单轮 84 MiB/s 的结果，无法确定此前异常的原因；
+顺序写吞吐波动较大，不据此判断性能提升。
+
+`juicefs-rdma.XpraJL/run.log` 在默认 8 槽下用真实 FUSE 和 TiKV 对 Pending
+执行独立 ABBA，每轮 256 × 32 KiB，全部迁移，无 stale 或 failed；回下载
+逐字节一致。每轮均记录 8 MiB Packing Lease。吞吐基线 3.78 / 3.70 MiB/s，
+新版 3.58 / 3.60 MiB/s；进程 CPU 分别为 1.27 / 1.32 s 和 1.41 / 1.36 s。
+该样本中新版略慢，未定位原因，不将差异归因于某条拷贝或锁路径。
+
+`juicefs-rdma.8iOvuN/run.log` 在三副本借用写期间终止一个必需 OSD，另两台
+各记录 8 次新增本地借用写提交；SDK 没有返回写成功或 Chunk ID，已确认的
+数据仍可读。保留盘并重启全部 OSD 后，旧数据读回和新写入均通过。SDK 单测
+另覆盖部分结果失败后的重试；两种证据不等同于实机掉电测试。
+
+[GitHub Actions 51568103323](https://github.com/Mulily0513/OmniChunkStore/actions/runs/51568103323)
+验证 OmniChunkStore `5cd2c8f6` 与 JuiceFS `25de0a8c`，通过 Protocol Check、
+单元测试及三副本 FUSE 和 S3 Gateway。该次 CI 使用 Soft-RoCE 与 KVM/QEMU
+模拟 NVMe，未运行可选 TCP + `io_uring` Job，不代表物理硬件验收。
