@@ -271,8 +271,7 @@ Pending、Compaction，以及小写和写构建器不可用。成功回包按实
 归因到打包。CPU 旧版 5.02 / 4.77 s、新版 5.09 / 4.79 s。该结果证明
 Packing 保留 Native 构建路径，不证明稳定提速。`juicefs-rdma.ouecXa`
 在同一 SDK 客户端的两个共享槽被普通构建器占住时，用剩余写槽完成真实 TiKV
-Journal 登记、三副本写入、接管和逐字节读回。未做长时间争用或物理
-RNIC / NVMe 测试。
+Journal 登记、三副本写入、接管和逐字节读回。未做物理 RNIC / NVMe 测试。
 
 指标复验：`juicefs-rdma.RSgePM` 的 Auto→TCP、`juicefs-rdma.bsBKMO`
 的 Legacy RDMA 均通过 FUSE/S3，分别采到 9,306,112 字节的对应回包指标；
@@ -293,9 +292,12 @@ FUSE 读写 ABBA，四轮逐字节校验通过：
 | 进程 CPU | 0.28 / 0.28 s | 0.22 / 0.24 s |
 | Go 累计分配 | 42.3 / 42.4 MB | 13.7 / 14.2 MB |
 | 吞吐 | 844.4 / 845.0 MiB/s | 896.8 / 826.6 MiB/s |
+| Native 占用峰值 | 6 / 6 槽 | 8 / 8 槽 |
+| SDK 槽位分配拒绝 | 0 / 0 | 0 / 0 |
 
 未复现 64 MiB 对照中单轮 84 MiB/s 的结果，无法确定此前异常的原因；
-顺序写吞吐波动较大，不据此判断性能提升。
+顺序写吞吐波动较大，不据此判断性能提升。新版借用 Page 平均持有
+14.5 / 16.9 ms，7 / 5 次借用因 JuiceFS 预算回退，并非 SDK 槽位耗尽。
 
 `juicefs-rdma.XpraJL/run.log` 在默认 8 槽下用真实 FUSE 和 TiKV 对 Pending
 执行独立 ABBA，每轮 256 × 32 KiB，全部迁移，无 stale 或 failed；回下载
@@ -312,3 +314,14 @@ FUSE 读写 ABBA，四轮逐字节校验通过：
 验证 OmniChunkStore `5cd2c8f6` 与 JuiceFS `25de0a8c`，通过 Protocol Check、
 单元测试及三副本 FUSE 和 S3 Gateway。该次 CI 使用 Soft-RoCE 与 KVM/QEMU
 模拟 NVMe，未运行可选 TCP + `io_uring` Job，不代表物理硬件验收。
+WSL 隔离三副本 `juicefs-rdma.iBpK52/run.log` 补跑 TCP + SPDK `io_uring`，
+FUSE、S3 Gateway 和 SDK Immutable 写入与读回通过。
+
+`juicefs-rdma.aXHw3B/run.log` 在 8 槽下用 Soft-RoCE + SPDK `io_uring`
+执行 90 秒混合 FUSE 验证：8 个读线程逐字节比较 101.34 GiB，4 个写线程
+验证 2,275 次 32 KiB 写入、Fsync 和读回。应用读字节含缓存命中，不能
+作为网络字节或零拷贝覆盖率分母。SDK 记录读/写槽位分配拒绝 3,695 / 404
+次，仍借用 5.45 GiB；Native 占用峰值 8 槽，Borrowed Page 峰值 3，
+采集结束时 8 槽全空闲、Borrowed Page 为 0。首次用 8 GiB 测试盘运行
+（`juicefs-rdma.zpyIYL/run.log`）触发 SPDK `ENOSPC`，使用新建的 32 GiB
+稀疏测试盘复跑，负载与断言不变。这不是长期稳定性或物理设备验收。
